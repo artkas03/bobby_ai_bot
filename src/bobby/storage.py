@@ -1,0 +1,86 @@
+from functools import lru_cache
+
+from supabase import Client, create_client
+
+from .config import settings
+
+HISTORY_LIMIT = 15
+MEMORY_MATCH_THRESHOLD = 0.45
+MEMORY_MATCH_COUNT = 4
+
+
+@lru_cache(maxsize=1)
+def client() -> Client:
+    return create_client(settings.supabase_url, settings.supabase_key)
+
+
+def get_llm_config() -> dict:
+    res = client().table("bot_config").select("*").eq("id", 1).execute()
+    if not res.data:
+        raise RuntimeError("bot_config has no row with id=1. Run sql/schema.sql and /set_key first.")
+    return res.data[0]
+
+
+def set_llm_config(provider: str, model_name: str, api_key: str) -> None:
+    client().table("bot_config").upsert(
+        {"id": 1, "provider": provider, "model_name": model_name, "api_key": api_key}
+    ).execute()
+
+
+def save_message(chat_id: str, sender: str, text: str, is_private: bool) -> None:
+    client().table("chat_history").insert(
+        {"chat_id": chat_id, "sender_name": sender, "message_text": text, "is_private": is_private}
+    ).execute()
+
+
+def recent_messages(limit: int = HISTORY_LIMIT) -> list[dict]:
+    """Latest messages across all chats, oldest first.
+
+    History is shared on purpose: the bot should see what each developer said,
+    including in DMs, to spot contradictions between them.
+    """
+    res = (
+        client()
+        .table("chat_history")
+        .select("sender_name, message_text, is_private")
+        .order("created_at", desc=True)
+        .limit(limit)
+        .execute()
+    )
+    return list(reversed(res.data))
+
+
+def save_memory(content: str, author: str, embedding: list[float], category: str = "decision") -> None:
+    client().table("project_memory").insert(
+        {"category": category, "content": content, "author": author, "embedding": embedding}
+    ).execute()
+
+
+def search_memory(embedding: list[float]) -> list[dict]:
+    res = client().rpc(
+        "match_memory",
+        {
+            "query_embedding": embedding,
+            "match_threshold": MEMORY_MATCH_THRESHOLD,
+            "match_count": MEMORY_MATCH_COUNT,
+        },
+    ).execute()
+    return res.data
+
+
+def open_prs() -> list[dict]:
+    return client().table("active_prs").select("*").eq("status", "open").execute().data
+
+
+def upsert_pr(repo: str, pr_number: int, author: str, title: str, summary: str, status: str) -> None:
+    client().table("active_prs").upsert(
+        {
+            "repo": repo,
+            "pr_number": pr_number,
+            "author": author,
+            "title": title,
+            "summary": summary,
+            "status": status,
+        },
+        on_conflict="repo,pr_number",
+    ).execute()

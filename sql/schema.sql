@@ -1,0 +1,67 @@
+-- Supabase schema for Bobby. Run once in the Supabase SQL editor.
+-- The vector size must match EMBEDDING_DIMENSIONS in src/bobby/llm.py.
+
+create extension if not exists vector;
+
+-- Single-row LLM settings, changed with /set_key.
+create table if not exists bot_config (
+    id          int primary key default 1 check (id = 1),
+    provider    text not null,
+    model_name  text not null,
+    api_key     text not null,
+    updated_at  timestamptz not null default now()
+);
+
+create table if not exists chat_history (
+    id            bigint generated always as identity primary key,
+    chat_id       text not null,
+    sender_name   text not null,
+    message_text  text not null,
+    is_private    boolean not null default false,
+    created_at    timestamptz not null default now()
+);
+create index if not exists chat_history_created_at_idx on chat_history (created_at desc);
+
+create table if not exists project_memory (
+    id          bigint generated always as identity primary key,
+    category    text not null default 'decision',
+    content     text not null,
+    author      text not null,
+    embedding   vector(768) not null,
+    created_at  timestamptz not null default now()
+);
+
+-- Filled by the GitHub webhook (src/bobby/platforms/github.py).
+create table if not exists active_prs (
+    id          bigint generated always as identity primary key,
+    repo        text not null,
+    pr_number   int not null,
+    author      text not null,
+    title       text not null,
+    summary     text not null default '',
+    status      text not null default 'open',  -- open / closed / merged
+    updated_at  timestamptz not null default now(),
+    unique (repo, pr_number)
+);
+
+-- Cosine-similarity search over project memory.
+create or replace function match_memory(
+    query_embedding vector(768),
+    match_threshold float,
+    match_count int
+)
+returns table (id bigint, category text, content text, author text, similarity float)
+language sql stable
+as $$
+    select id, category, content, author, 1 - (embedding <=> query_embedding) as similarity
+    from project_memory
+    where 1 - (embedding <=> query_embedding) > match_threshold
+    order by embedding <=> query_embedding
+    limit match_count;
+$$;
+
+-- The bot uses the service role key, so lock the tables down for everyone else.
+alter table bot_config     enable row level security;
+alter table chat_history   enable row level security;
+alter table project_memory enable row level security;
+alter table active_prs     enable row level security;

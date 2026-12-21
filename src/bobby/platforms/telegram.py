@@ -8,11 +8,15 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from .. import storage
 from ..config import settings
 from ..core import Attachment, IncomingMessage, handle_message
+from .telegram_format import markdown_to_html, split_message
 
 log = logging.getLogger(__name__)
 router = APIRouter()
 
 MAX_MESSAGE_LENGTH = 4096
+# Leaves room for the HTML tags added when formatting each chunk.
+CHUNK_LENGTH = 3500
+PROCESSING_TEXT = "⏳ Processing request..."
 # The Bot API refuses downloads over 20 MB.
 MAX_FILE_SIZE = 20 * 1024 * 1024
 # Album items arrive as separate updates; give the others a moment to be recorded.
@@ -39,9 +43,25 @@ async def download_file(file_id: str) -> bytes:
     return res.content
 
 
-async def send_text(chat_id: str, text: str) -> None:
-    for start in range(0, len(text), MAX_MESSAGE_LENGTH):
-        await call_api("sendMessage", {"chat_id": chat_id, "text": text[start:start + MAX_MESSAGE_LENGTH]})
+async def send_text(chat_id: str, text: str) -> int | None:
+    """Send formatted text, falling back to plain text if Telegram rejects the HTML.
+
+    Returns the id of the last message sent.
+    """
+    message_id = None
+    for chunk in split_message(text, CHUNK_LENGTH):
+        body = await call_api("sendMessage", {
+            "chat_id": chat_id, "text": markdown_to_html(chunk), "parse_mode": "HTML",
+        })
+        if not body.get("ok"):
+            body = await call_api("sendMessage", {"chat_id": chat_id, "text": chunk[:MAX_MESSAGE_LENGTH]})
+        message_id = (body.get("result") or {}).get("message_id")
+    return message_id
+
+
+async def delete_message(chat_id: str, message_id: int | None) -> None:
+    if message_id is not None:
+        await call_api("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
 
 
 def extract_files(message: dict) -> list[dict]:
@@ -73,13 +93,19 @@ async def collect_files(message: dict) -> list[dict]:
     if replied := message.get("reply_to_message"):
         sources.append(replied)
     for source in sources:
-        found += extract_files(source)
+        author = sender_name(source.get("from") or {})
+        files = extract_files(source)
         if group_id := source.get("media_group_id"):
             if source is message:
                 await asyncio.sleep(MEDIA_GROUP_WAIT_SECONDS)
-            found += await asyncio.to_thread(storage.media_group_files, chat_id, group_id)
+            files += await asyncio.to_thread(storage.media_group_files, chat_id, group_id)
+        found += [{**f, "shared_by": author} for f in files]
     unique = {f["file_id"]: f for f in found}
     return list(unique.values())
+
+
+def sender_name(user: dict) -> str:
+    return user.get("first_name") or user.get("username") or "Dev"
 
 
 def make_loader(message: dict):
@@ -90,10 +116,26 @@ def make_loader(message: dict):
                 log.info("Skipping %s: too large", f["file_name"])
                 continue
             data = await download_file(f["file_id"])
-            attachments.append(Attachment(f["file_name"], f["mime_type"], data))
+            attachments.append(Attachment(f["file_name"], f["mime_type"], data, f["shared_by"]))
         return attachments
 
     return load
+
+
+def make_progress_notifier(chat_id: str):
+    """Shows a placeholder once; ``clear`` deletes it before the real answer is sent."""
+    state: dict[str, int | None] = {"message_id": None}
+
+    async def notify() -> None:
+        if state["message_id"] is None:
+            body = await call_api("sendMessage", {"chat_id": chat_id, "text": PROCESSING_TEXT})
+            state["message_id"] = (body.get("result") or {}).get("message_id") or 0
+
+    async def clear() -> None:
+        await delete_message(chat_id, state["message_id"] or None)
+        state["message_id"] = None
+
+    return notify, clear
 
 
 def to_incoming(message: dict) -> IncomingMessage | None:
@@ -101,10 +143,9 @@ def to_incoming(message: dict) -> IncomingMessage | None:
     files = extract_files(message)
     if not text and not files:
         return None  # stickers, voice, service messages
-    sender = message["from"]
     return IncomingMessage(
         chat_id=str(message["chat"]["id"]),
-        sender=sender.get("first_name") or sender.get("username") or "Dev",
+        sender=sender_name(message["from"]),
         text=text,
         is_private=message["chat"]["type"] == "private",
         mentions_bot=_mentions_bot(message, text),
@@ -118,7 +159,7 @@ def reply_context(message: dict) -> str:
     replied = message.get("reply_to_message")
     if not replied:
         return ""
-    author = (replied.get("from") or {}).get("first_name") or "someone"
+    author = sender_name(replied.get("from") or {})
     text = (replied.get("text") or replied.get("caption") or "").strip()
     names = [f["file_name"] for f in extract_files(replied)]
     if names:
@@ -155,6 +196,7 @@ async def webhook(
     incoming = to_incoming(message)
     if incoming is None:
         return {"ok": True}
+    incoming.notify_processing, clear_progress = make_progress_notifier(incoming.chat_id)
 
     try:
         if files := extract_files(message):
@@ -166,9 +208,11 @@ async def webhook(
     except Exception:
         # Returning 200 stops Telegram from retrying the same update forever.
         log.exception("Failed to handle Telegram update %s", update.get("update_id"))
+        await clear_progress()
         await send_text(incoming.chat_id, "⚠️ Something went wrong. Check the logs.")
         return {"ok": True}
 
+    await clear_progress()
     if reply:
         if reply.delete_original:
             await call_api("deleteMessage", {"chat_id": incoming.chat_id, "message_id": message["message_id"]})

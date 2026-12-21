@@ -13,7 +13,14 @@ SYSTEM_PROMPT = (
     "You help the team run the project: keep a shared understanding of the game and its decisions, "
     "answer questions about the project, spot contradictions between people's ideas, agreed decisions "
     "and open PRs, and point out obvious mistakes before they land. You don't make decisions for the "
-    "team; you flag problems and suggest who should resolve them. Answer briefly and to the point.\n"
+    "team; you flag problems and suggest who should resolve them.\n"
+    "How to answer:\n"
+    "- Be concrete and actionable. When asked what to do next, propose specific next steps based on "
+    "the project knowledge and recent messages. Ask a clarifying question only when the answer truly "
+    "depends on information you don't have, and still give your best suggestion.\n"
+    "- Keep track of who said what. Every message is prefixed with its author's name; attribute ideas "
+    "and files to the person who actually shared them.\n"
+    "- Be brief. You may use **bold**, *italic*, `code` and bullet lists.\n"
     "Files: when users share project documents (design docs, specs, notes, code), read them and call "
     "save_to_memory with the key facts and decisions, so you can rely on them later. Don't save "
     "throwaway content such as screenshots of errors or chat jokes. Always save when a user asks you "
@@ -43,6 +50,7 @@ class Attachment:
     name: str
     mime_type: str
     data: bytes
+    shared_by: str = ""
 
 
 AttachmentLoader = Callable[[], Awaitable[list[Attachment]]]
@@ -50,6 +58,10 @@ AttachmentLoader = Callable[[], Awaitable[list[Attachment]]]
 
 async def _no_attachments() -> list[Attachment]:
     return []
+
+
+async def _do_nothing() -> None:
+    return None
 
 
 @dataclass
@@ -64,6 +76,8 @@ class IncomingMessage:
     # Text of the message this one replies to, e.g. "Dima: let's use Godot".
     reply_context: str = ""
     load_attachments: AttachmentLoader = _no_attachments
+    # Called once the bot starts slow work (downloads, LLM), e.g. to show "Processing request...".
+    notify_processing: Callable[[], Awaitable[None]] = _do_nothing
 
 
 @dataclass
@@ -122,6 +136,7 @@ async def _set_key(msg: IncomingMessage, args: str) -> Reply:
 
 
 async def _remember(msg: IncomingMessage, fact: str) -> Reply:
+    await msg.notify_processing()
     attachments = await msg.load_attachments()
     if attachments:
         request = fact or "Add these files to the project knowledge."
@@ -141,6 +156,7 @@ async def save_facts(facts: list[str], author: str) -> None:
 async def _answer(msg: IncomingMessage, text: str | None = None,
                   attachments: list[Attachment] | None = None) -> str:
     text = text or msg.text
+    await msg.notify_processing()
     if attachments is None:
         attachments = await msg.load_attachments()
     history, prs, embedding, cfg = await asyncio.gather(
@@ -150,7 +166,7 @@ async def _answer(msg: IncomingMessage, text: str | None = None,
         asyncio.to_thread(storage.get_llm_config),
     )
     memories = await asyncio.to_thread(storage.search_memory, embedding)
-    prompt = build_system_prompt(history, prs, memories)
+    prompt = build_system_prompt(history, prs, memories, speaker=msg.sender)
     request = f"{msg.sender}: {text}"
     if msg.reply_context:
         request = f"(In reply to {msg.reply_context})\n{request}"
@@ -177,6 +193,11 @@ def is_text_file(attachment: Attachment) -> bool:
     )
 
 
+def file_header(attachment: Attachment, note: str = "") -> str:
+    by = f", shared by {attachment.shared_by}" if attachment.shared_by else ""
+    return f"=== FILE: {attachment.name}{by}{note} ==="
+
+
 def build_user_content(text: str, attachments: list[Attachment]) -> list[dict]:
     parts = [{"type": "text", "text": text}]
     for attachment in attachments:
@@ -184,16 +205,16 @@ def build_user_content(text: str, attachments: list[Attachment]) -> list[dict]:
             body = attachment.data.decode("utf-8", errors="replace")
             if len(body) > MAX_TEXT_CHARS:
                 body = body[:MAX_TEXT_CHARS] + "\n[...truncated]"
-            parts.append({"type": "text", "text": f"=== FILE: {attachment.name} ===\n{body}"})
+            parts.append({"type": "text", "text": f"{file_header(attachment)}\n{body}"})
         elif attachment.mime_type in BINARY_MIME_TYPES:
-            parts.append({"type": "text", "text": f"=== FILE: {attachment.name} ==="})
+            parts.append({"type": "text", "text": file_header(attachment)})
             parts.append(llm.binary_part(attachment.mime_type, attachment.data, attachment.name))
         else:
-            parts.append({"type": "text", "text": f"=== FILE: {attachment.name} (unsupported type, not shown) ==="})
+            parts.append({"type": "text", "text": file_header(attachment, " (unsupported type, not shown)")})
     return parts
 
 
-def build_system_prompt(history: list[dict], prs: list[dict], memories: list[dict]) -> str:
+def build_system_prompt(history: list[dict], prs: list[dict], memories: list[dict], speaker: str = "") -> str:
     recent_chat = "\n".join(
         f"{m['sender_name']}{' (in DM)' if m['is_private'] else ''}: {m['message_text']}"
         for m in history
@@ -209,4 +230,5 @@ def build_system_prompt(history: list[dict], prs: list[dict], memories: list[dic
         f"=== AGREED DECISIONS AND KNOWLEDGE (VECTOR MEMORY) ===\n{memory_text}\n\n"
         f"=== OPEN PULL REQUESTS ===\n{open_prs}\n\n"
         f"=== RECENT MESSAGES ===\n{recent_chat}"
+        + (f"\n\nYou are now answering {speaker}. Talk to them directly, as \"you\"." if speaker else "")
     )

@@ -62,7 +62,8 @@ def test_telegram_detects_mention_and_splits_long_reply(monkeypatch):
     )
     assert res.status_code == 200
     assert seen[0].mentions_bot
-    assert [len(d["text"]) for _, d in sent] == [4096, 904]
+    assert [len(d["text"]) for _, d in sent] == [3500, 1500]
+    assert all(d["parse_mode"] == "HTML" for _, d in sent)
 
 
 def test_github_pr_event_is_stored(monkeypatch):
@@ -120,7 +121,9 @@ def test_caption_mention_triggers_bot_and_collects_album_and_reply_files(monkeyp
     assert stored[0][2] == "g1"
     msg, attachments = seen[0]
     assert msg.mentions_bot and msg.text == "@bobby_bot analyze these"
-    assert sorted(a.name for a in attachments) == ["CLAUDE.md", "GDD.md", "START_HERE.md"]
+    assert sorted((a.name, a.shared_by) for a in attachments) == [
+        ("CLAUDE.md", "A"), ("GDD.md", "Dev"), ("START_HERE.md", "A"),
+    ]
 
 
 def test_reply_text_is_passed_as_context(monkeypatch):
@@ -137,3 +140,39 @@ def test_reply_text_is_passed_as_context(monkeypatch):
     }
     client.post("/tg-webhook", json=update, headers={"X-Telegram-Bot-Api-Secret-Token": "tg-secret"})
     assert seen[0].reply_context == "Dima: Let's switch to Godot"
+
+
+def test_placeholder_is_deleted_before_answer(monkeypatch):
+    calls = []
+
+    async def fake_call(method, data):
+        calls.append((method, data.get("text"), data.get("message_id")))
+        return {"ok": True, "result": {"message_id": 42}}
+
+    async def fake_handle(msg):
+        await msg.notify_processing()
+        await msg.notify_processing()  # second call must not send another placeholder
+        return Reply("**Done**")
+
+    monkeypatch.setattr(telegram, "call_api", fake_call)
+    monkeypatch.setattr(telegram, "handle_message", fake_handle)
+    client.post("/tg-webhook", json=tg_update(), headers={"X-Telegram-Bot-Api-Secret-Token": "tg-secret"})
+    assert calls == [
+        ("sendMessage", telegram.PROCESSING_TEXT, None),
+        ("deleteMessage", None, 42),
+        ("sendMessage", "<b>Done</b>", None),
+    ]
+
+
+def test_plain_text_fallback_when_html_is_rejected(monkeypatch):
+    sent = []
+
+    async def fake_call(method, data):
+        sent.append(data)
+        return {"ok": "parse_mode" not in data}
+
+    monkeypatch.setattr(telegram, "call_api", fake_call)
+    import asyncio
+    asyncio.run(telegram.send_text("5", "**x"))
+    assert [d.get("parse_mode") for d in sent] == ["HTML", None]
+    assert sent[1]["text"] == "**x"

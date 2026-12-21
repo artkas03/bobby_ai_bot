@@ -93,3 +93,10 @@ def test_facts_from_model_are_saved(monkeypatch):
     reply = asyncio.run(core.handle_message(msg))
     assert saved == [("Combat is turn-based", "A", [0.0])]
     assert "Saved to project memory" in reply.text
+
+
+def test_prompt_names_the_speaker_and_file_author():
+    prompt = core.build_system_prompt([], [], [], speaker="Artem")
+    assert "You are now answering Artem" in prompt
+    parts = core.build_user_content("Artem: read", [core.Attachment("GDD.md", "text/markdown", b"x", "Dima")])
+    assert parts[1]["text"].startswith("=== FILE: GDD.md, shared by Dima ===")

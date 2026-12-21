@@ -2,6 +2,11 @@ import litellm
 
 from .config import settings
 
+litellm.suppress_debug_info = True
+
+# Retries smooth over short provider outages such as Gemini "high demand" 503s.
+NUM_RETRIES = 2
+
 EMBEDDING_MODEL = "gemini/gemini-embedding-001"
 # Must match the vector(...) size in sql/schema.sql.
 EMBEDDING_DIMENSIONS = 768
@@ -33,6 +38,7 @@ async def complete(model: str, api_key: str, system_prompt: str, user_message: s
     response = await litellm.acompletion(
         model=model,
         api_key=api_key,
+        num_retries=NUM_RETRIES,
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_message},

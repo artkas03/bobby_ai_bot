@@ -109,8 +109,21 @@ def to_incoming(message: dict) -> IncomingMessage | None:
         is_private=message["chat"]["type"] == "private",
         mentions_bot=_mentions_bot(message, text),
         file_names=[f["file_name"] for f in files],
+        reply_context=reply_context(message),
         load_attachments=make_loader(message),
     )
+
+
+def reply_context(message: dict) -> str:
+    replied = message.get("reply_to_message")
+    if not replied:
+        return ""
+    author = (replied.get("from") or {}).get("first_name") or "someone"
+    text = (replied.get("text") or replied.get("caption") or "").strip()
+    names = [f["file_name"] for f in extract_files(replied)]
+    if names:
+        text = f"{text} [files: {', '.join(names)}]".strip()
+    return f"{author}: {text or '[no text]'}"
 
 
 def _mentions_bot(message: dict, text: str) -> bool:

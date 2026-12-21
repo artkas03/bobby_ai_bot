@@ -9,12 +9,15 @@ from . import llm, storage
 log = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = (
-    "You are Bobby, the synchronizer of a small game development team. "
-    "Your job: keep the developers in sync, spot contradictions between their ideas and agreed decisions, "
-    "and warn about conflicts with open PRs. You don't make decisions for the team; you point out "
-    "mismatches and ask who should resolve them. Answer briefly and to the point. "
-    "When users attach files, read them. When they ask to remember something or to add files to the "
-    "project knowledge, call save_to_memory with the key facts and decisions."
+    "You are Bobby, the project assistant of a small game development team. "
+    "You help the team run the project: keep a shared understanding of the game and its decisions, "
+    "answer questions about the project, spot contradictions between people's ideas, agreed decisions "
+    "and open PRs, and point out obvious mistakes before they land. You don't make decisions for the "
+    "team; you flag problems and suggest who should resolve them. Answer briefly and to the point.\n"
+    "Files: when users share project documents (design docs, specs, notes, code), read them and call "
+    "save_to_memory with the key facts and decisions, so you can rely on them later. Don't save "
+    "throwaway content such as screenshots of errors or chat jokes. Always save when a user asks you "
+    "to remember something."
 )
 
 HELP_TEXT = (
@@ -58,6 +61,8 @@ class IncomingMessage:
     mentions_bot: bool = False
     # Names of files in this message, for chat history. Content is downloaded only when needed.
     file_names: list[str] = field(default_factory=list)
+    # Text of the message this one replies to, e.g. "Dima: let's use Godot".
+    reply_context: str = ""
     load_attachments: AttachmentLoader = _no_attachments
 
 
@@ -146,7 +151,10 @@ async def _answer(msg: IncomingMessage, text: str | None = None,
     )
     memories = await asyncio.to_thread(storage.search_memory, embedding)
     prompt = build_system_prompt(history, prs, memories)
-    content = build_user_content(f"{msg.sender}: {text}", attachments)
+    request = f"{msg.sender}: {text}"
+    if msg.reply_context:
+        request = f"(In reply to {msg.reply_context})\n{request}"
+    content = build_user_content(request, attachments)
     try:
         result = await llm.complete(cfg["model_name"], cfg["api_key"], prompt, content)
     except Exception:

@@ -121,3 +121,19 @@ def test_caption_mention_triggers_bot_and_collects_album_and_reply_files(monkeyp
     msg, attachments = seen[0]
     assert msg.mentions_bot and msg.text == "@bobby_bot analyze these"
     assert sorted(a.name for a in attachments) == ["CLAUDE.md", "GDD.md", "START_HERE.md"]
+
+
+def test_reply_text_is_passed_as_context(monkeypatch):
+    seen = []
+
+    async def fake_handle(msg):
+        seen.append(msg)
+
+    monkeypatch.setattr(telegram, "handle_message", fake_handle)
+    update = tg_update("is this ok?")
+    update["message"]["reply_to_message"] = {
+        "message_id": 3, "from": {"id": 2, "first_name": "Dima"}, "chat": update["message"]["chat"],
+        "text": "Let's switch to Godot",
+    }
+    client.post("/tg-webhook", json=update, headers={"X-Telegram-Bot-Api-Secret-Token": "tg-secret"})
+    assert seen[0].reply_context == "Dima: Let's switch to Godot"

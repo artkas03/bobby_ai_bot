@@ -1,9 +1,10 @@
 # Bobby
 
-A synchronizer bot for a two-person game dev team. Bobby sits in a Telegram chat, remembers the
-decisions you agree on, watches open pull requests, and points out when a new idea contradicts
-something that was already decided or something a teammate is building right now. It doesn't make
-decisions for the team; it keeps everyone on the same page.
+A project assistant for a two-person game dev team. Bobby sits in a Telegram chat and keeps
+everyone on the same page: it learns from the documents you share, remembers the decisions you
+agree on, watches open pull requests, and points out contradictions and obvious mistakes before
+they turn into work that has to be redone. It doesn't make decisions for the team; it flags
+problems and suggests who should resolve them.
 
 ## Features
 
@@ -11,9 +12,10 @@ decisions for the team; it keeps everyone on the same page.
   decisions and the list of open PRs.
 - **Project memory.** `/remember <fact>` stores a decision as a vector embedding; relevant facts
   are retrieved by semantic search (pgvector) when someone asks a question.
-- **Reads files.** Text files (Markdown, code, configs), images and PDFs attached to a message,
-  to its album, or to the message you reply to are passed to the model. Ask Bobby to add them to
-  the project knowledge and it saves the key facts to memory.
+- **Learns from files.** Text files (Markdown, code, configs), images and PDFs attached to a
+  message, to its album, or to the message you reply to are passed to the model. Bobby saves the
+  key facts from project documents to memory and relies on them in later answers.
+- **Understands replies.** When you reply to a message, its text and files are part of the context.
 - **PR awareness.** A GitHub webhook keeps a table of open, closed and merged pull requests.
 - **Swappable LLM.** `/set_key <provider> <key>` switches between Gemini, Claude, OpenAI or any
   [LiteLLM](https://docs.litellm.ai/) model at runtime, with no redeploy.

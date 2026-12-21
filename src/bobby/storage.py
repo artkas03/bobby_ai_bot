@@ -6,7 +6,7 @@ from .config import settings
 
 HISTORY_LIMIT = 15
 MEMORY_MATCH_THRESHOLD = 0.45
-MEMORY_MATCH_COUNT = 4
+MEMORY_MATCH_COUNT = 8
 
 
 @lru_cache(maxsize=1)

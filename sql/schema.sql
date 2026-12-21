@@ -44,6 +44,21 @@ create table if not exists active_prs (
     unique (repo, pr_number)
 );
 
+-- File ids seen in chats, so an album caption or a reply can find files sent in other messages.
+create table if not exists chat_files (
+    id              bigint generated always as identity primary key,
+    chat_id         text not null,
+    message_id      bigint not null,
+    media_group_id  text,
+    file_id         text not null,
+    file_name       text not null,
+    mime_type       text not null,
+    file_size       bigint not null default 0,
+    created_at      timestamptz not null default now(),
+    unique (chat_id, message_id, file_id)
+);
+create index if not exists chat_files_media_group_idx on chat_files (chat_id, media_group_id);
+
 -- Cosine-similarity search over project memory.
 create or replace function match_memory(
     query_embedding vector(768),
@@ -65,3 +80,4 @@ alter table bot_config     enable row level security;
 alter table chat_history   enable row level security;
 alter table project_memory enable row level security;
 alter table active_prs     enable row level security;
+alter table chat_files     enable row level security;

@@ -84,3 +84,27 @@ def upsert_pr(repo: str, pr_number: int, author: str, title: str, summary: str, 
         },
         on_conflict="repo,pr_number",
     ).execute()
+
+
+def save_files(chat_id: str, message_id: int, media_group_id: str | None, files: list[dict]) -> None:
+    """Remember file ids so a later message (album caption, reply) can find them."""
+    client().table("chat_files").upsert(
+        [
+            {"chat_id": chat_id, "message_id": message_id, "media_group_id": media_group_id, **f}
+            for f in files
+        ],
+        on_conflict="chat_id,message_id,file_id",
+    ).execute()
+
+
+def media_group_files(chat_id: str, media_group_id: str) -> list[dict]:
+    res = (
+        client()
+        .table("chat_files")
+        .select("file_id, file_name, mime_type, file_size")
+        .eq("chat_id", chat_id)
+        .eq("media_group_id", media_group_id)
+        .order("message_id")
+        .execute()
+    )
+    return res.data

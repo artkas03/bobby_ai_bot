@@ -84,3 +84,40 @@ def test_github_rejects_bad_signature():
     res = client.post("/github-webhook", content=b"{}",
                       headers={"X-Hub-Signature-256": "sha256=bad", "X-GitHub-Event": "pull_request"})
     assert res.status_code == 403
+
+
+def test_caption_mention_triggers_bot_and_collects_album_and_reply_files(monkeypatch):
+    seen, stored = [], []
+    monkeypatch.setattr(telegram, "MEDIA_GROUP_WAIT_SECONDS", 0)
+    monkeypatch.setattr(telegram.storage, "save_files", lambda *a: stored.append(a))
+    monkeypatch.setattr(telegram.storage, "media_group_files", lambda chat, group: [
+        {"file_id": "f1", "file_name": "CLAUDE.md", "mime_type": "text/markdown", "file_size": 10},
+        {"file_id": "f2", "file_name": "START_HERE.md", "mime_type": "text/markdown", "file_size": 10},
+    ])
+
+    async def fake_download(file_id):
+        return file_id.encode()
+
+    async def fake_handle(msg):
+        seen.append((msg, await msg.load_attachments()))
+
+    monkeypatch.setattr(telegram, "download_file", fake_download)
+    monkeypatch.setattr(telegram, "handle_message", fake_handle)
+
+    update = tg_update(chat_type="group")
+    message = update["message"]
+    del message["text"]
+    message["caption"] = "@bobby_bot analyze these"
+    message["media_group_id"] = "g1"
+    message["document"] = {"file_id": "f2", "file_name": "START_HERE.md", "mime_type": "text/markdown"}
+    message["reply_to_message"] = {
+        "message_id": 3, "from": {"id": 2}, "chat": message["chat"],
+        "document": {"file_id": "f0", "file_name": "GDD.md", "mime_type": "text/markdown"},
+    }
+    res = client.post("/tg-webhook", json=update, headers={"X-Telegram-Bot-Api-Secret-Token": "tg-secret"})
+
+    assert res.status_code == 200
+    assert stored[0][2] == "g1"
+    msg, attachments = seen[0]
+    assert msg.mentions_bot and msg.text == "@bobby_bot analyze these"
+    assert sorted(a.name for a in attachments) == ["CLAUDE.md", "GDD.md", "START_HERE.md"]

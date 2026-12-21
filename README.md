@@ -11,6 +11,9 @@ decisions for the team; it keeps everyone on the same page.
   decisions and the list of open PRs.
 - **Project memory.** `/remember <fact>` stores a decision as a vector embedding; relevant facts
   are retrieved by semantic search (pgvector) when someone asks a question.
+- **Reads files.** Text files (Markdown, code, configs), images and PDFs attached to a message,
+  to its album, or to the message you reply to are passed to the model. Ask Bobby to add them to
+  the project knowledge and it saves the key facts to memory.
 - **PR awareness.** A GitHub webhook keeps a table of open, closed and merged pull requests.
 - **Swappable LLM.** `/set_key <provider> <key>` switches between Gemini, Claude, OpenAI or any
   [LiteLLM](https://docs.litellm.ai/) model at runtime, with no redeploy.
@@ -41,11 +44,13 @@ GitHub ────webhook──▶ platforms/github.py ───┘      │
 | Command | What it does |
 | --- | --- |
 | `/remember <fact>` | Save a decision to project memory |
+| `/remember` with files | Save the key facts from the attached or replied-to files |
 | `/set_key <provider> <api_key>` | Switch the LLM. DM only; the message is deleted right away. Providers: `gemini`, `claude`, `openai`, `opensource`, or a full LiteLLM model id |
 | `/help` | List commands |
 
 In a DM the bot answers every message. In a group it answers when mentioned (`@your_bot`) or
-replied to, and silently records everything else as context.
+replied to, and silently records everything else as context. Put the mention in the file caption to
+ask about files; a file sent without a caption is only recorded.
 
 > History is shared across chats on purpose: Bobby sees what each developer said in their DMs too,
 > because contradictions often appear between two private conversations.

@@ -1,6 +1,8 @@
 import asyncio
 import logging
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import PurePath
 
 from . import llm, storage
 
@@ -10,16 +12,41 @@ SYSTEM_PROMPT = (
     "You are Bobby, the synchronizer of a small game development team. "
     "Your job: keep the developers in sync, spot contradictions between their ideas and agreed decisions, "
     "and warn about conflicts with open PRs. You don't make decisions for the team; you point out "
-    "mismatches and ask who should resolve them. Answer briefly and to the point."
+    "mismatches and ask who should resolve them. Answer briefly and to the point. "
+    "When users attach files, read them. When they ask to remember something or to add files to the "
+    "project knowledge, call save_to_memory with the key facts and decisions."
 )
 
 HELP_TEXT = (
     "Commands:\n"
     "/remember <fact> - save a decision to project memory\n"
+    "/remember with files attached - save the key facts from the files\n"
     "/set_key <provider> <api_key> - switch the LLM (DM only). "
     f"Providers: {', '.join(llm.PROVIDER_MODELS)} or any LiteLLM model id\n"
-    "Mention me in a group or write to me in a DM to get an answer."
+    "Mention me in a group or write to me in a DM to get an answer. "
+    "I read attached text files, images and PDFs, and files in the message you reply to."
 )
+
+TEXT_EXTENSIONS = {
+    ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".ini", ".csv", ".xml", ".html",
+    ".py", ".cs", ".cpp", ".h", ".hpp", ".c", ".js", ".ts", ".gd", ".lua", ".shader", ".sql",
+}
+BINARY_MIME_TYPES = {"application/pdf", "image/jpeg", "image/png", "image/webp", "image/gif"}
+MAX_TEXT_CHARS = 60_000
+
+
+@dataclass
+class Attachment:
+    name: str
+    mime_type: str
+    data: bytes
+
+
+AttachmentLoader = Callable[[], Awaitable[list[Attachment]]]
+
+
+async def _no_attachments() -> list[Attachment]:
+    return []
 
 
 @dataclass
@@ -29,6 +56,9 @@ class IncomingMessage:
     text: str
     is_private: bool
     mentions_bot: bool = False
+    # Names of files in this message, for chat history. Content is downloaded only when needed.
+    file_names: list[str] = field(default_factory=list)
+    load_attachments: AttachmentLoader = _no_attachments
 
 
 @dataclass
@@ -57,11 +87,18 @@ async def handle_message(msg: IncomingMessage) -> Reply | None:
         if name in ("help", "start"):
             return Reply(HELP_TEXT)
 
-    await asyncio.to_thread(storage.save_message, msg.chat_id, msg.sender, msg.text, msg.is_private)
+    await asyncio.to_thread(storage.save_message, msg.chat_id, msg.sender, history_text(msg), msg.is_private)
 
-    if not (msg.is_private or msg.mentions_bot):
+    # A file sent without a caption is only recorded; it may be one item of an album.
+    if not msg.text or not (msg.is_private or msg.mentions_bot):
         return None
     return Reply(await _answer(msg))
+
+
+def history_text(msg: IncomingMessage) -> str:
+    if not msg.file_names:
+        return msg.text
+    return f"{msg.text} [files: {', '.join(msg.file_names)}]".strip()
 
 
 async def _set_key(msg: IncomingMessage, args: str) -> Reply:
@@ -80,28 +117,72 @@ async def _set_key(msg: IncomingMessage, args: str) -> Reply:
 
 
 async def _remember(msg: IncomingMessage, fact: str) -> Reply:
+    attachments = await msg.load_attachments()
+    if attachments:
+        request = fact or "Add these files to the project knowledge."
+        return Reply(await _answer(msg, text=request, attachments=attachments))
     if not fact:
-        return Reply("Usage: /remember <fact>")
-    embedding = await llm.embed(fact)
-    await asyncio.to_thread(storage.save_memory, fact, msg.sender, embedding)
+        return Reply("Usage: /remember <fact>, or attach files to /remember")
+    await save_facts([fact], msg.sender)
     return Reply("🧠 Saved to project memory.")
 
 
-async def _answer(msg: IncomingMessage) -> str:
+async def save_facts(facts: list[str], author: str) -> None:
+    embeddings = await llm.embed_many(facts)
+    for fact, embedding in zip(facts, embeddings):
+        await asyncio.to_thread(storage.save_memory, fact, author, embedding)
+
+
+async def _answer(msg: IncomingMessage, text: str | None = None,
+                  attachments: list[Attachment] | None = None) -> str:
+    text = text or msg.text
+    if attachments is None:
+        attachments = await msg.load_attachments()
     history, prs, embedding, cfg = await asyncio.gather(
         asyncio.to_thread(storage.recent_messages),
         asyncio.to_thread(storage.open_prs),
-        llm.embed(msg.text),
+        llm.embed(text),
         asyncio.to_thread(storage.get_llm_config),
     )
     memories = await asyncio.to_thread(storage.search_memory, embedding)
     prompt = build_system_prompt(history, prs, memories)
+    content = build_user_content(f"{msg.sender}: {text}", attachments)
     try:
-        return await llm.complete(cfg["model_name"], cfg["api_key"], prompt, f"{msg.sender}: {msg.text}")
+        result = await llm.complete(cfg["model_name"], cfg["api_key"], prompt, content)
     except Exception:
         # Don't echo the exception: provider errors can include parts of the API key.
         log.exception("LLM call failed for model %s", cfg["model_name"])
         return f"⚠️ LLM error ({cfg['model_name']}). Check the logs or switch the key with /set_key."
+
+    reply = result.text.strip()
+    if result.facts_to_save:
+        await save_facts(result.facts_to_save, msg.sender)
+        saved = "\n".join(f"• {fact}" for fact in result.facts_to_save)
+        reply = f"{reply}\n\n🧠 Saved to project memory:\n{saved}".strip()
+    return reply or "🤔 The model returned an empty answer."
+
+
+def is_text_file(attachment: Attachment) -> bool:
+    return (
+        attachment.mime_type.startswith("text/")
+        or PurePath(attachment.name).suffix.lower() in TEXT_EXTENSIONS
+    )
+
+
+def build_user_content(text: str, attachments: list[Attachment]) -> list[dict]:
+    parts = [{"type": "text", "text": text}]
+    for attachment in attachments:
+        if is_text_file(attachment):
+            body = attachment.data.decode("utf-8", errors="replace")
+            if len(body) > MAX_TEXT_CHARS:
+                body = body[:MAX_TEXT_CHARS] + "\n[...truncated]"
+            parts.append({"type": "text", "text": f"=== FILE: {attachment.name} ===\n{body}"})
+        elif attachment.mime_type in BINARY_MIME_TYPES:
+            parts.append({"type": "text", "text": f"=== FILE: {attachment.name} ==="})
+            parts.append(llm.binary_part(attachment.mime_type, attachment.data, attachment.name))
+        else:
+            parts.append({"type": "text", "text": f"=== FILE: {attachment.name} (unsupported type, not shown) ==="})
+    return parts
 
 
 def build_system_prompt(history: list[dict], prs: list[dict], memories: list[dict]) -> str:

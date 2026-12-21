@@ -176,3 +176,22 @@ def test_plain_text_fallback_when_html_is_rejected(monkeypatch):
     asyncio.run(telegram.send_text("5", "**x"))
     assert [d.get("parse_mode") for d in sent] == ["HTML", None]
     assert sent[1]["text"] == "**x"
+
+
+def test_failed_placeholder_does_not_block_answer(monkeypatch):
+    sent = []
+
+    async def fake_call(method, data):
+        if data.get("text") == telegram.PROCESSING_TEXT:
+            raise telegram.httpx.ConnectError("boom")
+        sent.append((method, data.get("text")))
+        return {"ok": True, "result": {"message_id": 1}}
+
+    async def fake_handle(msg):
+        await msg.notify_processing()
+        return Reply("answer")
+
+    monkeypatch.setattr(telegram, "call_api", fake_call)
+    monkeypatch.setattr(telegram, "handle_message", fake_handle)
+    client.post("/tg-webhook", json=tg_update(), headers={"X-Telegram-Bot-Api-Secret-Token": "tg-secret"})
+    assert sent == [("sendMessage", "answer")]

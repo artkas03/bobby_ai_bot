@@ -25,6 +25,14 @@ class Settings:
         default_factory=lambda: _int_list(os.environ.get("ALLOWED_USERS", ""))
     )
 
+    # Models tried in order when the main one is overloaded. Must use the same API key.
+    # Empty means the defaults in llm.py.
+    fallback_models: list[str] = field(
+        default_factory=lambda: [
+            m.strip() for m in os.environ.get("FALLBACK_MODELS", "").split(",") if m.strip()
+        ]
+    )
+
     # GitHub
     github_webhook_secret: str = field(
         default_factory=lambda: os.environ.get("GITHUB_WEBHOOK_SECRET", "")

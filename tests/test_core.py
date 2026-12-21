@@ -100,3 +100,37 @@ def test_prompt_names_the_speaker_and_file_author():
     assert "You are now answering Artem" in prompt
     parts = core.build_user_content("Artem: read", [core.Attachment("GDD.md", "text/markdown", b"x", "Dima")])
     assert parts[1]["text"].startswith("=== FILE: GDD.md, shared by Dima ===")
+
+
+def test_model_chain_keeps_same_provider():
+    chain = core.llm.model_chain("gemini/gemini-3.5-flash-lite")
+    assert chain[0] == "gemini/gemini-3.5-flash-lite"
+    assert len(chain) > 1 and all(m.startswith("gemini/") for m in chain)
+    assert core.llm.model_chain("anthropic/claude-sonnet-5-5") == ["anthropic/claude-sonnet-5-5"]
+
+
+def test_complete_falls_back_when_model_is_overloaded(monkeypatch):
+    tried = []
+
+    async def fake_once(model, *args):
+        tried.append(model)
+        if len(tried) == 1:
+            raise core.llm.litellm.ServiceUnavailableError("busy", llm_provider="gemini", model=model)
+        return core.llm.Completion("ok")
+
+    monkeypatch.setattr(core.llm, "_complete_once", fake_once)
+    result = asyncio.run(core.llm.complete("gemini/gemini-3.5-flash-lite", "k", "p", []))
+    assert result.text == "ok" and len(tried) == 2
+
+
+def test_complete_raises_when_all_models_fail(monkeypatch):
+    async def fake_once(model, *args):
+        raise core.llm.litellm.ServiceUnavailableError("busy", llm_provider="gemini", model=model)
+
+    monkeypatch.setattr(core.llm, "_complete_once", fake_once)
+    try:
+        asyncio.run(core.llm.complete("gemini/gemini-3.5-flash-lite", "k", "p", []))
+    except core.llm.ModelsUnavailableError as error:
+        assert error.models[0] == "gemini/gemini-3.5-flash-lite"
+    else:
+        raise AssertionError("expected ModelsUnavailableError")

@@ -173,6 +173,8 @@ async def _answer(msg: IncomingMessage, text: str | None = None,
     content = build_user_content(request, attachments)
     try:
         result = await llm.complete(cfg["model_name"], cfg["api_key"], prompt, content)
+    except llm.ModelsUnavailableError as error:
+        return f"⏳ The models are overloaded right now ({', '.join(error.models)}). Try again in a minute."
     except Exception:
         # Don't echo the exception: provider errors can include parts of the API key.
         log.exception("LLM call failed for model %s", cfg["model_name"])

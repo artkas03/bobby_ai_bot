@@ -19,6 +19,8 @@ CHUNK_LENGTH = 3500
 PROCESSING_TEXT = "⏳ Processing request..."
 # The Bot API refuses downloads over 20 MB.
 MAX_FILE_SIZE = 20 * 1024 * 1024
+# Retries for network errors when talking to the Bot API.
+API_ATTEMPTS = 3
 # Album items arrive as separate updates; give the others a moment to be recorded.
 MEDIA_GROUP_WAIT_SECONDS = 1.5
 
@@ -26,7 +28,14 @@ MEDIA_GROUP_WAIT_SECONDS = 1.5
 async def call_api(method: str, data: dict) -> dict:
     url = f"https://api.telegram.org/bot{settings.telegram_token}/{method}"
     async with httpx.AsyncClient(timeout=15) as client:
-        res = await client.post(url, json=data)
+        for attempt in range(1, API_ATTEMPTS + 1):
+            try:
+                res = await client.post(url, json=data)
+                break
+            except httpx.TransportError:
+                if attempt == API_ATTEMPTS:
+                    raise
+                await asyncio.sleep(0.5 * attempt)
     body = res.json()
     if not body.get("ok"):
         log.warning("Telegram %s failed: %s", method, body.get("description"))
@@ -126,13 +135,21 @@ def make_progress_notifier(chat_id: str):
     """Shows a placeholder once; ``clear`` deletes it before the real answer is sent."""
     state: dict[str, int | None] = {"message_id": None}
 
+    # Both are best-effort: a failed placeholder must not stop the real answer.
     async def notify() -> None:
         if state["message_id"] is None:
-            body = await call_api("sendMessage", {"chat_id": chat_id, "text": PROCESSING_TEXT})
-            state["message_id"] = (body.get("result") or {}).get("message_id") or 0
+            state["message_id"] = 0
+            try:
+                body = await call_api("sendMessage", {"chat_id": chat_id, "text": PROCESSING_TEXT})
+                state["message_id"] = (body.get("result") or {}).get("message_id") or 0
+            except Exception:
+                log.warning("Could not send the progress message", exc_info=True)
 
     async def clear() -> None:
-        await delete_message(chat_id, state["message_id"] or None)
+        try:
+            await delete_message(chat_id, state["message_id"] or None)
+        except Exception:
+            log.warning("Could not delete the progress message", exc_info=True)
         state["message_id"] = None
 
     return notify, clear

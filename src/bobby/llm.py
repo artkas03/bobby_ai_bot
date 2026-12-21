@@ -1,15 +1,35 @@
 import base64
 import json
+import logging
 from dataclasses import dataclass, field
 
 import litellm
 
 from .config import settings
 
+log = logging.getLogger(__name__)
+
 litellm.suppress_debug_info = True
 
-# Retries smooth over short provider outages such as Gemini "high demand" 503s.
-NUM_RETRIES = 2
+# Retries per model; after that the next fallback model is tried.
+NUM_RETRIES = 1
+
+# Used when FALLBACK_MODELS is not set. Only models of the main model's provider are tried.
+DEFAULT_FALLBACK_MODELS = [
+    "gemini/gemini-3.8-flash",
+    "gemini/gemini-3.6-flash",
+    "gemini/gemini-3.1-flash-lite",
+]
+
+# Errors that mean "try another model", as opposed to a bad key or a bad request.
+OVERLOAD_ERRORS = (
+    litellm.ServiceUnavailableError,
+    litellm.RateLimitError,
+    litellm.InternalServerError,
+    litellm.BadGatewayError,
+    litellm.Timeout,
+    litellm.APIConnectionError,
+)
 
 EMBEDDING_MODEL = "gemini/gemini-embedding-001"
 # Must match the vector(...) size in sql/schema.sql.
@@ -41,6 +61,12 @@ SAVE_TO_MEMORY_TOOL = {
         },
     },
 }
+
+
+class ModelsUnavailableError(Exception):
+    def __init__(self, models: list[str]):
+        super().__init__(f"All models unavailable: {', '.join(models)}")
+        self.models = models
 
 
 @dataclass
@@ -82,7 +108,26 @@ def _supports_tools(model: str) -> bool:
         return False
 
 
+def model_chain(model: str) -> list[str]:
+    """The main model followed by fallbacks from the same provider."""
+    provider = model.split("/", 1)[0] if "/" in model else ""
+    fallbacks = settings.fallback_models or DEFAULT_FALLBACK_MODELS
+    same_provider = [m for m in fallbacks if provider and m.startswith(f"{provider}/") and m != model]
+    return [model, *same_provider]
+
+
 async def complete(model: str, api_key: str, system_prompt: str, user_content: list[dict]) -> Completion:
+    """Ask the model, falling back to other models of the same provider when it is overloaded."""
+    chain = model_chain(model)
+    for candidate in chain:
+        try:
+            return await _complete_once(candidate, api_key, system_prompt, user_content)
+        except OVERLOAD_ERRORS as error:
+            log.warning("Model %s unavailable (%s), trying the next one", candidate, type(error).__name__)
+    raise ModelsUnavailableError(chain)
+
+
+async def _complete_once(model: str, api_key: str, system_prompt: str, user_content: list[dict]) -> Completion:
     kwargs = {}
     if _supports_tools(model):
         kwargs["tools"] = [SAVE_TO_MEMORY_TOOL]

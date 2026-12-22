@@ -1,10 +1,13 @@
+from datetime import datetime, timezone
 from functools import lru_cache
 
 from supabase import Client, create_client
 
 from .config import settings
 
-HISTORY_LIMIT = 15
+HISTORY_LIMIT = 40
+# Upper bound for one discussion's messages passed to the model.
+DISCUSSION_MESSAGE_LIMIT = 1000
 MEMORY_MATCH_THRESHOLD = 0.45
 MEMORY_MATCH_COUNT = 8
 
@@ -108,3 +111,61 @@ def media_group_files(chat_id: str, media_group_id: str) -> list[dict]:
         .execute()
     )
     return res.data
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def open_discussion(chat_id: str) -> dict | None:
+    res = (
+        client()
+        .table("discussions")
+        .select("*")
+        .eq("chat_id", chat_id)
+        .eq("status", "open")
+        .limit(1)
+        .execute()
+    )
+    return res.data[0] if res.data else None
+
+
+def start_discussion(chat_id: str, topic: str, questions: list[str]) -> dict:
+    """Open a discussion in the chat, closing the previous one if it is still open."""
+    now = _now()
+    client().table("discussions").update({"status": "closed", "closed_at": now}) \
+        .eq("chat_id", chat_id).eq("status", "open").execute()
+    res = client().table("discussions").insert(
+        {"chat_id": chat_id, "topic": topic, "questions": questions, "question_started_at": now}
+    ).execute()
+    return res.data[0]
+
+
+def advance_discussion(discussion_id: int, current_index: int, decisions: list[dict], finished: bool) -> None:
+    """Move to the question at ``current_index``; its transcript starts now."""
+    now = _now()
+    update = {"current_index": current_index, "decisions": decisions, "question_started_at": now}
+    if finished:
+        update.update({"status": "closed", "closed_at": now})
+    client().table("discussions").update(update).eq("id", discussion_id).execute()
+
+
+def close_discussion(discussion_id: int, summary: str) -> None:
+    client().table("discussions").update(
+        {"status": "closed", "summary": summary, "closed_at": _now()}
+    ).eq("id", discussion_id).execute()
+
+
+def messages_since(chat_id: str, since: str, limit: int = DISCUSSION_MESSAGE_LIMIT) -> list[dict]:
+    """Up to ``limit`` latest messages of one chat from ``since`` on, oldest first."""
+    res = (
+        client()
+        .table("chat_history")
+        .select("sender_name, message_text, is_private")
+        .eq("chat_id", chat_id)
+        .gte("created_at", since)
+        .order("created_at", desc=True)
+        .limit(limit)
+        .execute()
+    )
+    return list(reversed(res.data))

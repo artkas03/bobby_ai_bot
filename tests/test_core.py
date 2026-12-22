@@ -65,9 +65,9 @@ def test_file_without_caption_is_recorded_but_not_answered(monkeypatch):
 def test_facts_from_model_are_saved(monkeypatch):
     saved = []
 
-    async def fake_complete(model, key, prompt, content):
+    async def fake_complete(model, key, prompt, content, tools=None):
         assert "=== FILE: GDD.md ===\n# Combat is turn-based" in content[1]["text"]
-        return core.llm.Completion("Done.", ["Combat is turn-based"])
+        return core.llm.Completion("Done.", [("save_to_memory", {"facts": ["Combat is turn-based"]})])
 
     async def fake_embed_many(texts):
         return [[0.0] for _ in texts]
@@ -87,6 +87,7 @@ def test_facts_from_model_are_saved(monkeypatch):
     monkeypatch.setattr(core.storage, "search_memory", lambda e: [])
     monkeypatch.setattr(core.storage, "get_llm_config", lambda: {"model_name": "m", "api_key": "k"})
     monkeypatch.setattr(core.storage, "save_memory", lambda *a: saved.append(a))
+    monkeypatch.setattr(core.storage, "open_discussion", lambda chat: None)
 
     msg = IncomingMessage(chat_id="1", sender="A", text="add to project knowledge", is_private=True,
                           load_attachments=attachments)
@@ -139,3 +140,111 @@ def test_complete_raises_when_all_models_fail(monkeypatch):
 def test_failed_download_is_mentioned_not_fatal():
     parts = core.build_user_content("A: read", [core.Attachment("GDD.md", "text/markdown", None, "Dima")])
     assert parts[1]["text"] == "=== FILE: GDD.md, shared by Dima (could not be downloaded, not shown) ==="
+
+
+def _stub_answer_deps(monkeypatch, discussion=None, transcript=None, prompts=None, saved_messages=None,
+                      completion=None, store=None):
+    store = store if store is not None else {}
+
+    async def fake_complete(model, key, prompt, content, tools=None):
+        if prompts is not None:
+            prompts.append(prompt)
+        return completion or core.llm.Completion("Question 1: which engine?")
+
+    async def fake_embed(text):
+        return [0.0]
+
+    async def fake_embed_many(texts):
+        return [[0.0] for _ in texts]
+
+    monkeypatch.setattr(core.llm, "complete", fake_complete)
+    monkeypatch.setattr(core.llm, "embed", fake_embed)
+    monkeypatch.setattr(core.llm, "embed_many", fake_embed_many)
+    monkeypatch.setattr(core.storage, "save_message",
+                        lambda *a: saved_messages.append(a) if saved_messages is not None else None)
+    monkeypatch.setattr(core.storage, "recent_messages", lambda: [])
+    monkeypatch.setattr(core.storage, "open_prs", lambda: [])
+    monkeypatch.setattr(core.storage, "search_memory", lambda e: [])
+    monkeypatch.setattr(core.storage, "get_llm_config", lambda: {"model_name": "m", "api_key": "k"})
+    monkeypatch.setattr(core.storage, "open_discussion", lambda chat: discussion)
+    monkeypatch.setattr(core.storage, "messages_since", lambda chat, since: transcript or [])
+    monkeypatch.setattr(core.storage, "save_memory", lambda *a: store.setdefault("memory", []).append(a))
+    monkeypatch.setattr(core.storage, "start_discussion",
+                        lambda *a: store.setdefault("started", []).append(a) or
+                        {"id": 1, "topic": a[1], "questions": a[2], "current_index": 0, "decisions": []})
+    monkeypatch.setattr(core.storage, "advance_discussion", lambda *a: store.setdefault("advanced", []).append(a))
+    monkeypatch.setattr(core.storage, "close_discussion", lambda *a: store.setdefault("closed", []).append(a))
+    return store
+
+
+def _discussion(index=0, questions=("Engine?", "Camera?")):
+    return {"id": 7, "topic": "Tech", "questions": list(questions), "current_index": index,
+            "decisions": [], "question_started_at": "2026-12-22T00:00:00Z"}
+
+
+def test_bot_answer_is_saved_to_history(monkeypatch):
+    saved = []
+    _stub_answer_deps(monkeypatch, saved_messages=saved)
+    msg = IncomingMessage(chat_id="1", sender="Artem", text="what next?", is_private=True)
+    asyncio.run(core.handle_message(msg))
+    assert saved[-1] == ("1", "Bobby", "Question 1: which engine?", True)
+
+
+def test_model_opens_discussion_from_a_tag(monkeypatch):
+    completion = core.llm.Completion("Let's start. Engine?",
+                                     [("start_discussion", {"topic": "Tech", "questions": ["Engine?", "Camera?"]})])
+    store = _stub_answer_deps(monkeypatch, completion=completion)
+    msg = IncomingMessage(chat_id="1", sender="Artem", text="@bobby_bot let's discuss these", is_private=False,
+                          mentions_bot=True)
+    reply = asyncio.run(core.handle_message(msg))
+    assert store["started"] == [("1", "Tech", ["Engine?", "Camera?"])]
+    assert "Discussion opened: Tech (2 questions)" in reply.text
+
+
+def test_discussion_prompt_has_current_question_and_whole_transcript(monkeypatch):
+    prompts = []
+    transcript = [{"sender_name": f"U{i}", "message_text": f"msg {i}", "is_private": False} for i in range(300)]
+    _stub_answer_deps(monkeypatch, discussion=_discussion(), transcript=transcript, prompts=prompts)
+    msg = IncomingMessage(chat_id="1", sender="Artem", text="@bobby_bot ok?", is_private=False, mentions_bot=True)
+    asyncio.run(core.handle_message(msg))
+    assert "Current question (1 of 2): Engine?" in prompts[0]
+    assert "U0: msg 0" in prompts[0] and "U299: msg 299" in prompts[0]
+
+
+def test_model_resolves_question_and_moves_on(monkeypatch):
+    completion = core.llm.Completion("Unity it is. Next: camera?", [("resolve_question", {"decision": "Unity"})])
+    store = _stub_answer_deps(monkeypatch, discussion=_discussion(), completion=completion)
+    msg = IncomingMessage(chat_id="1", sender="Artem", text="@bobby_bot decided?", is_private=False, mentions_bot=True)
+    reply = asyncio.run(core.handle_message(msg))
+    assert store["advanced"] == [(7, 1, [{"question": "Engine?", "decision": "Unity"}], False)]
+    assert store["memory"][0][0] == "Engine?: Unity"
+    assert "Decided (1/2): Unity" in reply.text
+
+
+def test_last_question_closes_discussion(monkeypatch):
+    store = _stub_answer_deps(monkeypatch, discussion=_discussion(index=1))
+    msg = IncomingMessage(chat_id="1", sender="Artem", text="/next Third person", is_private=False)
+    reply = asyncio.run(core.handle_message(msg))
+    assert store["advanced"][0][3] is True
+    assert "last question" in reply.text
+
+
+def test_manual_next_shows_next_question(monkeypatch):
+    _stub_answer_deps(monkeypatch, discussion=_discussion())
+    msg = IncomingMessage(chat_id="1", sender="Artem", text="/next Unity", is_private=False)
+    reply = asyncio.run(core.handle_message(msg))
+    assert reply.text.endswith("Next question: Camera?")
+
+
+def test_done_closes_with_summary(monkeypatch):
+    store = _stub_answer_deps(monkeypatch, discussion=_discussion())
+    reply = asyncio.run(core.handle_message(IncomingMessage(chat_id="1", sender="A", text="/done", is_private=False)))
+    assert store["closed"] == [(7, "Question 1: which engine?")]
+    assert reply.text.startswith("🏁 Discussion closed: Tech")
+
+
+def test_long_transcript_keeps_latest_messages():
+    messages = [{"sender_name": "U", "message_text": "x" * 1000, "is_private": False} for _ in range(400)]
+    text = core.format_transcript(messages)
+    assert text.startswith("[...earlier messages omitted...]")
+    assert len(text) <= core.MAX_TRANSCRIPT_CHARS + 100

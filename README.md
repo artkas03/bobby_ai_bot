@@ -15,6 +15,13 @@ problems and suggests who should resolve them.
 - **Learns from files.** Text files (Markdown, code, configs), images and PDFs attached to a
   message, to its album, or to the message you reply to are passed to the model. Bobby saves the
   key facts from project documents to memory and relies on them in later answers.
+- **Discussion mode.** Tag Bobby with a question or a question list ("let's go through these")
+  and it opens a discussion on its own, then takes the questions one at a time: offers options,
+  challenges weak answers, and flags conflicts with earlier decisions. Tag it again and it judges
+  whether you reached a decision: if so, it saves it and moves to the next question; if not, it says
+  what is still open. For the current question it sees every message, however many there are, but
+  the model is only called when someone tags Bobby or replies to it, which keeps free-tier usage low.
+- **Remembers its own answers,** so follow-ups make sense.
 - **Understands replies.** When you reply to a message, its text and files are part of the context.
 - **PR awareness.** A GitHub webhook keeps a table of open, closed and merged pull requests.
 - **Swappable LLM.** `/set_key <provider> <key>` switches between Gemini, Claude, OpenAI or any
@@ -48,6 +55,9 @@ GitHub ────webhook──▶ platforms/github.py ───┘      │
 | `/remember <fact>` | Save a decision to project memory |
 | `/remember` with files | Save the key facts from the attached or replied-to files |
 | `/set_key <provider> <api_key>` | Switch the LLM. DM only; the message is deleted right away. Providers: `gemini`, `claude`, `openai`, `opensource`, or a full LiteLLM model id |
+| `/discuss <topic>` | Start a discussion by hand; attach or reply to a question list to use it |
+| `/next [decision]` | Close the current question, with your wording of the decision if given |
+| `/done [note]` | End the discussion and post a summary |
 | `/help` | List commands |
 
 In a DM the bot answers every message. In a group it answers when mentioned (`@your_bot`) or

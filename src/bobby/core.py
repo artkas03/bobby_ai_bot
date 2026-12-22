@@ -27,10 +27,44 @@ SYSTEM_PROMPT = (
     "to remember something."
 )
 
+BOT_NAME = "Bobby"
+
+DISCUSSION_START_RULES = (
+    "Discussions: when users ask you to discuss a question with them, or share a list of questions "
+    "to go through, call start_discussion with the questions and ask the first one."
+)
+
+DISCUSSION_RULES = (
+    "A discussion is open in this chat and you see every message about the current question. "
+    "It can be about anything: game design, code, planning, tools, process. Help the team reach a "
+    "clear answer:\n"
+    "- Work on the current question only. Where it helps, offer concrete options with trade-offs and "
+    "a recommendation, challenge vague or risky answers, and point out conflicts with earlier "
+    "decisions.\n"
+    "- Each time you're asked, judge from the messages whether the team reached a clear decision on "
+    "the current question. If yes: state the decision, call resolve_question, and ask the next "
+    "question. If not: say what is still unresolved and what would settle it.\n"
+    "- If people disagree, sum up both positions; don't decide for them.\n"
+    "- Call end_discussion if users want to stop or switch to something else."
+)
+
+CLOSING_REQUEST = (
+    "The discussion is over. Write a short summary: decisions made, open questions, and who owns them."
+)
+
+# Transcripts longer than this keep only their latest messages.
+MAX_TRANSCRIPT_CHARS = 150_000
+UPCOMING_QUESTIONS_SHOWN = 3
+
 HELP_TEXT = (
     "Commands:\n"
     "/remember <fact> - save a decision to project memory\n"
     "/remember with files attached - save the key facts from the files\n"
+    "Discussions open and move on by themselves: tag me with a question or a question list to "
+    "start, tag me again to check if you've decided. Manual commands:\n"
+    "/discuss <topic> - start a discussion; attach or reply to a question list to use it\n"
+    "/next [decision] - close the current question (with your wording of the decision, if given)\n"
+    "/done - end the discussion and summarize it\n"
     "/set_key <provider> <api_key> - switch the LLM (DM only). "
     f"Providers: {', '.join(llm.PROVIDER_MODELS)} or any LiteLLM model id\n"
     "Mention me in a group or write to me in a DM to get an answer. "
@@ -105,6 +139,12 @@ async def handle_message(msg: IncomingMessage) -> Reply | None:
             return await _remember(msg, args)
         if name in ("help", "start"):
             return Reply(HELP_TEXT)
+        if name == "discuss":
+            return await _discuss(msg, args)
+        if name == "next":
+            return await _next(msg, args)
+        if name == "done":
+            return await _done(msg, args)
 
     await asyncio.to_thread(storage.save_message, msg.chat_id, msg.sender, history_text(msg), msg.is_private)
 
@@ -147,6 +187,86 @@ async def _remember(msg: IncomingMessage, fact: str) -> Reply:
     return Reply("🧠 Saved to project memory.")
 
 
+async def _discuss(msg: IncomingMessage, topic: str) -> Reply:
+    subject = topic or "the questions in the attached files"
+    await asyncio.to_thread(storage.save_message, msg.chat_id, msg.sender, f"/discuss {topic}".strip(), msg.is_private)
+    request = (f"Start a discussion about {subject}: call start_discussion with the questions to go "
+               "through, then ask the first one.")
+    return Reply(await _answer(msg, text=request))
+
+
+async def _next(msg: IncomingMessage, decision: str) -> Reply:
+    discussion = await asyncio.to_thread(storage.open_discussion, msg.chat_id)
+    if not discussion:
+        return Reply("There is no open discussion in this chat.")
+    if not decision:
+        request = ("Decide whether the team reached a decision on the current question. If so, call "
+                   "resolve_question and ask the next question; if not, say what is still open.")
+        return Reply(await _answer(msg, text=request, attachments=[]))
+    discussion, note = await _resolve_question(discussion, decision, msg.sender)
+    if discussion is None:
+        return Reply(note)
+    upcoming = discussion["questions"][discussion["current_index"]]
+    return Reply(f"{note}\n\n❓ Next question: {upcoming}")
+
+
+async def _done(msg: IncomingMessage, note: str) -> Reply:
+    discussion = await asyncio.to_thread(storage.open_discussion, msg.chat_id)
+    if not discussion:
+        return Reply("There is no open discussion in this chat.")
+    request = CLOSING_REQUEST + (f" Note from {msg.sender}: {note}" if note else "")
+    summary = await _answer(msg, text=request, attachments=[])
+    await asyncio.to_thread(storage.close_discussion, discussion["id"], summary)
+    return Reply(f"🏁 Discussion closed: {discussion['topic']}\n\n{summary}")
+
+
+async def _resolve_question(discussion: dict, decision: str, author: str) -> tuple[dict | None, str]:
+    """Record the decision, save it to memory and move on. Returns the discussion (None if finished)."""
+    questions = discussion["questions"]
+    index = discussion["current_index"]
+    question = questions[index] if index < len(questions) else discussion["topic"]
+    decisions = [*discussion.get("decisions", []), {"question": question, "decision": decision}]
+    next_index = index + 1
+    finished = next_index >= len(questions)
+    await asyncio.to_thread(storage.advance_discussion, discussion["id"], next_index, decisions, finished)
+    await save_facts([f"{question}: {decision}"], author)
+    note = f"✅ Decided ({index + 1}/{len(questions)}): {decision}"
+    if finished:
+        return None, f"{note}\n🏁 That was the last question, the discussion is closed."
+    return {**discussion, "current_index": next_index, "decisions": decisions}, note
+
+
+def _clean_strings(value) -> list[str]:
+    return [v.strip() for v in value or [] if isinstance(v, str) and v.strip()]
+
+
+async def _apply_tool_calls(msg: IncomingMessage, calls: list[tuple[str, dict]],
+                            discussion: dict | None) -> list[str]:
+    """Run what the model asked for and return notes to append to the reply."""
+    notes, facts = [], []
+    for name, args in calls:
+        if name == "save_to_memory":
+            facts += _clean_strings(args.get("facts"))
+        elif name == "start_discussion":
+            topic = str(args.get("topic") or "Discussion").strip()
+            questions = _clean_strings(args.get("questions")) or [topic]
+            discussion = await asyncio.to_thread(storage.start_discussion, msg.chat_id, topic, questions)
+            notes.append(f"🗣 Discussion opened: {topic} ({len(questions)} questions)")
+        elif name == "resolve_question" and discussion:
+            decision = str(args.get("decision") or "").strip()
+            if decision:
+                discussion, note = await _resolve_question(discussion, decision, msg.sender)
+                notes.append(note)
+        elif name == "end_discussion" and discussion:
+            await asyncio.to_thread(storage.close_discussion, discussion["id"], str(args.get("summary") or ""))
+            notes.append(f"🏁 Discussion closed: {discussion['topic']}")
+            discussion = None
+    if facts:
+        await save_facts(facts, msg.sender)
+        notes.append("🧠 Saved to project memory:\n" + "\n".join(f"• {fact}" for fact in facts))
+    return notes
+
+
 async def save_facts(facts: list[str], author: str) -> None:
     embeddings = await llm.embed_many(facts)
     for fact, embedding in zip(facts, embeddings):
@@ -159,20 +279,27 @@ async def _answer(msg: IncomingMessage, text: str | None = None,
     await msg.notify_processing()
     if attachments is None:
         attachments = await msg.load_attachments()
-    history, prs, embedding, cfg = await asyncio.gather(
+    history, prs, embedding, cfg, discussion = await asyncio.gather(
         asyncio.to_thread(storage.recent_messages),
         asyncio.to_thread(storage.open_prs),
         llm.embed(text),
         asyncio.to_thread(storage.get_llm_config),
+        asyncio.to_thread(storage.open_discussion, msg.chat_id),
     )
     memories = await asyncio.to_thread(storage.search_memory, embedding)
-    prompt = build_system_prompt(history, prs, memories, speaker=msg.sender)
+    transcript = None
+    if discussion:
+        transcript = await asyncio.to_thread(
+            storage.messages_since, msg.chat_id, discussion["question_started_at"]
+        )
+    prompt = build_system_prompt(history, prs, memories, speaker=msg.sender,
+                                 discussion=discussion, transcript=transcript)
     request = f"{msg.sender}: {text}"
     if msg.reply_context:
         request = f"(In reply to {msg.reply_context})\n{request}"
     content = build_user_content(request, attachments)
     try:
-        result = await llm.complete(cfg["model_name"], cfg["api_key"], prompt, content)
+        result = await llm.complete(cfg["model_name"], cfg["api_key"], prompt, content, tools=llm.ALL_TOOLS)
     except llm.ModelsUnavailableError as error:
         return f"⏳ The models are overloaded right now ({', '.join(error.models)}). Try again in a minute."
     except Exception:
@@ -180,12 +307,12 @@ async def _answer(msg: IncomingMessage, text: str | None = None,
         log.exception("LLM call failed for model %s", cfg["model_name"])
         return f"⚠️ LLM error ({cfg['model_name']}). Check the logs or switch the key with /set_key."
 
-    reply = result.text.strip()
-    if result.facts_to_save:
-        await save_facts(result.facts_to_save, msg.sender)
-        saved = "\n".join(f"• {fact}" for fact in result.facts_to_save)
-        reply = f"{reply}\n\n🧠 Saved to project memory:\n{saved}".strip()
-    return reply or "🤔 The model returned an empty answer."
+    notes = await _apply_tool_calls(msg, result.tool_calls, discussion)
+    reply = "\n\n".join([result.text.strip(), *notes]).strip()
+    reply = reply or "🤔 The model returned an empty answer."
+    # Keep the bot's own answers in history, so it remembers what it asked and proposed.
+    await asyncio.to_thread(storage.save_message, msg.chat_id, BOT_NAME, reply, msg.is_private)
+    return reply
 
 
 def is_text_file(attachment: Attachment) -> bool:
@@ -218,21 +345,63 @@ def build_user_content(text: str, attachments: list[Attachment]) -> list[dict]:
     return parts
 
 
-def build_system_prompt(history: list[dict], prs: list[dict], memories: list[dict], speaker: str = "") -> str:
-    recent_chat = "\n".join(
+def format_messages(messages: list[dict]) -> str:
+    return "\n".join(
         f"{m['sender_name']}{' (in DM)' if m['is_private'] else ''}: {m['message_text']}"
-        for m in history
+        for m in messages
     )
+
+
+def format_transcript(messages: list[dict]) -> str:
+    """Whole discussion, or its latest part if it is too long for the model."""
+    lines = format_messages(messages).split("\n")
+    total, kept = 0, []
+    for line in reversed(lines):
+        total += len(line) + 1
+        if total > MAX_TRANSCRIPT_CHARS:
+            kept.append("[...earlier messages omitted...]")
+            break
+        kept.append(line)
+    return "\n".join(reversed(kept))
+
+
+def format_discussion(discussion: dict) -> str:
+    questions = discussion["questions"]
+    index = discussion["current_index"]
+    decided = "\n".join(f"- {d['question']}: {d['decision']}" for d in discussion.get("decisions", []))
+    upcoming = "\n".join(f"- {q}" for q in questions[index + 1:index + 1 + UPCOMING_QUESTIONS_SHOWN])
+    return (
+        f"=== DISCUSSION: {discussion['topic']} ===\n"
+        f"Current question ({index + 1} of {len(questions)}): {questions[index]}\n"
+        f"Upcoming questions:\n{upcoming or '- none, this is the last one'}\n"
+        f"Decided so far:\n{decided or '- nothing yet'}"
+    )
+
+
+def build_system_prompt(history: list[dict], prs: list[dict], memories: list[dict], speaker: str = "",
+                        discussion: dict | None = None, transcript: list[dict] | None = None) -> str:
+    recent_chat = format_messages(history)
     open_prs = "\n".join(
         f"PR #{p['pr_number']} ({p['author']}): {p['title']} - {p['summary']}" for p in prs
     ) or "No open PRs."
     memory_text = "\n".join(
         f"[{m['category']}] {m['content']} (by {m['author']})" for m in memories
     ) or "No relevant entries."
-    return (
-        f"{SYSTEM_PROMPT}\n\n"
-        f"=== AGREED DECISIONS AND KNOWLEDGE (VECTOR MEMORY) ===\n{memory_text}\n\n"
-        f"=== OPEN PULL REQUESTS ===\n{open_prs}\n\n"
-        f"=== RECENT MESSAGES ===\n{recent_chat}"
-        + (f"\n\nYou are now answering {speaker}. Talk to them directly, as \"you\"." if speaker else "")
-    )
+    sections = [
+        SYSTEM_PROMPT,
+        f"You are {BOT_NAME}; lines from {BOT_NAME} in the history are your own earlier answers.",
+        f"=== AGREED DECISIONS AND KNOWLEDGE (VECTOR MEMORY) ===\n{memory_text}",
+        f"=== OPEN PULL REQUESTS ===\n{open_prs}",
+        f"=== RECENT MESSAGES (ALL CHATS) ===\n{recent_chat}",
+    ]
+    if discussion:
+        sections.append(DISCUSSION_RULES)
+        sections.append(format_discussion(discussion))
+        sections.append(
+            f"=== EVERY MESSAGE ABOUT THE CURRENT QUESTION ===\n{format_transcript(transcript or [])}"
+        )
+    else:
+        sections.append(DISCUSSION_START_RULES)
+    if speaker:
+        sections.append(f"You are now answering {speaker}. Talk to them directly, as \"you\".")
+    return "\n\n".join(sections)

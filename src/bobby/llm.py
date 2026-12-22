@@ -43,24 +43,53 @@ PROVIDER_MODELS = {
     "opensource": "openrouter/deepseek/deepseek-chat:free",
 }
 
-SAVE_TO_MEMORY_TOOL = {
-    "type": "function",
-    "function": {
-        "name": "save_to_memory",
-        "description": (
-            "Save facts to the team's long-term project memory. Call it only when a user asks you to "
-            "remember something or to add files to the project knowledge. Each fact must be one "
-            "self-contained statement that makes sense without the original message or file."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "facts": {"type": "array", "items": {"type": "string"}},
-            },
-            "required": ["facts"],
+def _tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required},
         },
+    }
+
+
+SAVE_TO_MEMORY_TOOL = _tool(
+    "save_to_memory",
+    "Save facts to the team's long-term project memory. Each fact must be one self-contained "
+    "statement that makes sense without the original message or file.",
+    {"facts": {"type": "array", "items": {"type": "string"}}},
+    ["facts"],
+)
+
+START_DISCUSSION_TOOL = _tool(
+    "start_discussion",
+    "Open a discussion in this chat when users want to discuss a question or a list of questions. "
+    "List every question to go through, in order, each one self-contained (prefix it with its "
+    "section if the list has sections). Skip questions that already have an agreed answer.",
+    {
+        "topic": {"type": "string", "description": "Short name of the discussion"},
+        "questions": {"type": "array", "items": {"type": "string"}},
     },
-}
+    ["topic", "questions"],
+)
+
+RESOLVE_QUESTION_TOOL = _tool(
+    "resolve_question",
+    "Close the current question when the discussion shows a clear decision everyone agreed to. "
+    "The decision is saved to memory and the discussion moves to the next question.",
+    {"decision": {"type": "string", "description": "The agreed answer, self-contained"}},
+    ["decision"],
+)
+
+END_DISCUSSION_TOOL = _tool(
+    "end_discussion",
+    "End the whole discussion early, when users say so or move on to something else.",
+    {"summary": {"type": "string"}},
+    ["summary"],
+)
+
+ALL_TOOLS = [SAVE_TO_MEMORY_TOOL, START_DISCUSSION_TOOL, RESOLVE_QUESTION_TOOL, END_DISCUSSION_TOOL]
 
 
 class ModelsUnavailableError(Exception):
@@ -72,7 +101,7 @@ class ModelsUnavailableError(Exception):
 @dataclass
 class Completion:
     text: str
-    facts_to_save: list[str] = field(default_factory=list)
+    tool_calls: list[tuple[str, dict]] = field(default_factory=list)
 
 
 def resolve_model(provider: str) -> str:
@@ -116,21 +145,23 @@ def model_chain(model: str) -> list[str]:
     return [model, *same_provider]
 
 
-async def complete(model: str, api_key: str, system_prompt: str, user_content: list[dict]) -> Completion:
+async def complete(model: str, api_key: str, system_prompt: str, user_content: list[dict],
+                   tools: list[dict] | None = None) -> Completion:
     """Ask the model, falling back to other models of the same provider when it is overloaded."""
     chain = model_chain(model)
     for candidate in chain:
         try:
-            return await _complete_once(candidate, api_key, system_prompt, user_content)
+            return await _complete_once(candidate, api_key, system_prompt, user_content, tools)
         except OVERLOAD_ERRORS as error:
             log.warning("Model %s unavailable (%s), trying the next one", candidate, type(error).__name__)
     raise ModelsUnavailableError(chain)
 
 
-async def _complete_once(model: str, api_key: str, system_prompt: str, user_content: list[dict]) -> Completion:
+async def _complete_once(model: str, api_key: str, system_prompt: str, user_content: list[dict],
+                         tools: list[dict] | None = None) -> Completion:
     kwargs = {}
-    if _supports_tools(model):
-        kwargs["tools"] = [SAVE_TO_MEMORY_TOOL]
+    if tools and _supports_tools(model):
+        kwargs["tools"] = tools
     response = await litellm.acompletion(
         model=model,
         api_key=api_key,
@@ -142,9 +173,12 @@ async def _complete_once(model: str, api_key: str, system_prompt: str, user_cont
         **kwargs,
     )
     message = response.choices[0].message
-    facts = []
+    calls = []
     for call in message.tool_calls or []:
-        if call.function.name == "save_to_memory":
+        try:
             args = json.loads(call.function.arguments or "{}")
-            facts += [f.strip() for f in args.get("facts", []) if isinstance(f, str) and f.strip()]
-    return Completion(text=message.content or "", facts_to_save=facts)
+        except json.JSONDecodeError:
+            log.warning("Ignoring malformed arguments for tool %s", call.function.name)
+            continue
+        calls.append((call.function.name, args))
+    return Completion(text=message.content or "", tool_calls=calls)

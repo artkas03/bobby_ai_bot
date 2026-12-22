@@ -59,6 +59,24 @@ create table if not exists chat_files (
 );
 create index if not exists chat_files_media_group_idx on chat_files (chat_id, media_group_id);
 
+-- Discussions: an ordered list of questions the team goes through one by one. The bot sees every
+-- message of the chat since the current question started.
+create table if not exists discussions (
+    id                   bigint generated always as identity primary key,
+    chat_id              text not null,
+    topic                text not null,
+    questions            jsonb not null default '[]',  -- ["question", ...]
+    current_index        int not null default 0,
+    decisions            jsonb not null default '[]',  -- [{"question": ..., "decision": ...}]
+    status               text not null default 'open',  -- open / closed
+    summary              text,
+    started_at           timestamptz not null default now(),
+    question_started_at  timestamptz not null default now(),
+    closed_at            timestamptz
+);
+create unique index if not exists discussions_one_open_per_chat on discussions (chat_id) where status = 'open';
+create index if not exists chat_history_chat_created_idx on chat_history (chat_id, created_at);
+
 -- Cosine-similarity search over project memory.
 create or replace function match_memory(
     query_embedding vector(768),
@@ -81,3 +99,4 @@ alter table chat_history   enable row level security;
 alter table project_memory enable row level security;
 alter table active_prs     enable row level security;
 alter table chat_files     enable row level security;
+alter table discussions    enable row level security;

@@ -25,17 +25,21 @@ API_ATTEMPTS = 3
 MEDIA_GROUP_WAIT_SECONDS = 1.5
 
 
-async def call_api(method: str, data: dict) -> dict:
-    url = f"https://api.telegram.org/bot{settings.telegram_token}/{method}"
-    async with httpx.AsyncClient(timeout=15) as client:
+async def request_with_retry(method: str, url: str, timeout: float, **kwargs) -> httpx.Response:
+    """HTTP request to Telegram, retried on network errors such as failed TLS handshakes."""
+    async with httpx.AsyncClient(timeout=timeout) as client:
         for attempt in range(1, API_ATTEMPTS + 1):
             try:
-                res = await client.post(url, json=data)
-                break
+                return await client.request(method, url, **kwargs)
             except httpx.TransportError:
                 if attempt == API_ATTEMPTS:
                     raise
                 await asyncio.sleep(0.5 * attempt)
+
+
+async def call_api(method: str, data: dict) -> dict:
+    url = f"https://api.telegram.org/bot{settings.telegram_token}/{method}"
+    res = await request_with_retry("POST", url, timeout=15, json=data)
     body = res.json()
     if not body.get("ok"):
         log.warning("Telegram %s failed: %s", method, body.get("description"))
@@ -46,8 +50,7 @@ async def download_file(file_id: str) -> bytes:
     info = await call_api("getFile", {"file_id": file_id})
     path = info["result"]["file_path"]
     url = f"https://api.telegram.org/file/bot{settings.telegram_token}/{path}"
-    async with httpx.AsyncClient(timeout=30) as client:
-        res = await client.get(url)
+    res = await request_with_retry("GET", url, timeout=30)
     res.raise_for_status()
     return res.content
 
@@ -124,7 +127,12 @@ def make_loader(message: dict):
             if f["file_size"] > MAX_FILE_SIZE:
                 log.info("Skipping %s: too large", f["file_name"])
                 continue
-            data = await download_file(f["file_id"])
+            try:
+                data = await download_file(f["file_id"])
+            except Exception:
+                # One broken download shouldn't cost the whole answer; the model is told it's missing.
+                log.warning("Could not download %s", f["file_name"], exc_info=True)
+                data = None
             attachments.append(Attachment(f["file_name"], f["mime_type"], data, f["shared_by"]))
         return attachments
 

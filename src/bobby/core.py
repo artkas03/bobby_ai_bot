@@ -49,7 +49,7 @@ MAX_TEXT_CHARS = 60_000
 class Attachment:
     name: str
     mime_type: str
-    data: bytes
+    data: bytes | None  # None if the download failed
     shared_by: str = ""
 
 
@@ -203,7 +203,9 @@ def file_header(attachment: Attachment, note: str = "") -> str:
 def build_user_content(text: str, attachments: list[Attachment]) -> list[dict]:
     parts = [{"type": "text", "text": text}]
     for attachment in attachments:
-        if is_text_file(attachment):
+        if attachment.data is None:
+            parts.append({"type": "text", "text": file_header(attachment, " (could not be downloaded, not shown)")})
+        elif is_text_file(attachment):
             body = attachment.data.decode("utf-8", errors="replace")
             if len(body) > MAX_TEXT_CHARS:
                 body = body[:MAX_TEXT_CHARS] + "\n[...truncated]"

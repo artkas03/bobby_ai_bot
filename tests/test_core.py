@@ -134,3 +134,8 @@ def test_complete_raises_when_all_models_fail(monkeypatch):
         assert error.models[0] == "gemini/gemini-3.5-flash-lite"
     else:
         raise AssertionError("expected ModelsUnavailableError")
+
+
+def test_failed_download_is_mentioned_not_fatal():
+    parts = core.build_user_content("A: read", [core.Attachment("GDD.md", "text/markdown", None, "Dima")])
+    assert parts[1]["text"] == "=== FILE: GDD.md, shared by Dima (could not be downloaded, not shown) ==="

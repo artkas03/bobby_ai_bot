@@ -195,3 +195,36 @@ def test_failed_placeholder_does_not_block_answer(monkeypatch):
     monkeypatch.setattr(telegram, "handle_message", fake_handle)
     client.post("/tg-webhook", json=tg_update(), headers={"X-Telegram-Bot-Api-Secret-Token": "tg-secret"})
     assert sent == [("sendMessage", "answer")]
+
+
+def test_download_retries_network_errors(monkeypatch):
+    import asyncio
+    attempts = []
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, method, url, **kwargs):
+            attempts.append(method)
+            if len(attempts) < 3:
+                raise telegram.httpx.ConnectError("tls")
+            return telegram.httpx.Response(200, content=b"data", request=telegram.httpx.Request(method, url))
+
+    async def fake_call(method, data):
+        return {"ok": True, "result": {"file_path": "docs/a.md"}}
+
+    async def no_sleep(seconds):
+        return None
+
+    monkeypatch.setattr(telegram.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(telegram.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(telegram, "call_api", fake_call)
+    assert asyncio.run(telegram.download_file("f1")) == b"data"
+    assert attempts == ["GET", "GET", "GET"]

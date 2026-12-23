@@ -22,6 +22,10 @@ SYSTEM_PROMPT = (
     "- Keep track of who said what. Every message is prefixed with its author's name; attribute ideas "
     "and files to the person who actually shared them.\n"
     "- Be brief. You may use **bold**, *italic*, `code` and bullet lists.\n"
+    "- Never present a guess, an example someone gave (\"for example...\"), or your own suggestion "
+    "as a decision. Only what is in project memory or what the team explicitly agreed counts as "
+    "decided. Label your proposals as proposals, and in summaries and documents mark anything not "
+    "agreed as \"not decided\" instead of filling the gap.\n"
     "Files: when users share project documents (design docs, specs, notes, code), read them and call "
     "save_to_memory with the key facts and decisions, so you can rely on them later. Don't save "
     "throwaway content such as screenshots of errors or chat jokes. Always save when a user asks you "
@@ -58,6 +62,11 @@ CLOSING_REQUEST = (
     "The discussion is over. Write a short summary: decisions made, open questions, and who owns them."
 )
 
+# Similarity of a new fact to an existing entry: above DUPLICATE it is skipped, above SIMILAR the
+# user is warned and can /forget the old one. Tuned for gemini-embedding-001.
+DUPLICATE_SIMILARITY = 0.97
+SIMILAR_SIMILARITY = 0.85
+
 # Up to this size the whole project memory goes into the prompt; beyond it, the newest entries
 # plus the ones most similar to the question.
 MAX_MEMORY_CHARS = 120_000
@@ -81,6 +90,7 @@ HELP_TEXT = (
     "/question - show the current question\n"
     "/export [pdf] - all questions and decisions of the latest discussion as a file\n"
     "/export memory [pdf] - the whole project memory as a file\n"
+    "/forget <id> [id...] - hide outdated memory entries\n"
     "/next [decision] - close the current question (with your wording of the decision, if given)\n"
     "/done - end the discussion and summarize it\n"
     "/set_key <provider> <api_key> - switch the LLM (DM only). "
@@ -160,6 +170,8 @@ async def handle_message(msg: IncomingMessage) -> Reply | None:
             return Reply(HELP_TEXT)
         if name == "discuss":
             return await _discuss(msg, args)
+        if name == "forget":
+            return await _forget(args)
         if name == "export":
             return await _export(msg, args)
         if name == "question":
@@ -206,8 +218,16 @@ async def _remember(msg: IncomingMessage, fact: str) -> Reply:
         return await _answer(msg, text=request, attachments=attachments)
     if not fact:
         return Reply("Usage: /remember <fact>, or attach files to /remember")
-    await save_facts([fact], msg.sender)
-    return Reply("🧠 Saved to project memory.")
+    notes = await save_facts([fact], msg.sender)
+    return Reply("\n".join(["🧠 Saved to project memory.", *notes]))
+
+
+async def _forget(args: str) -> Reply:
+    ids = _clean_ids(args.replace(",", " ").split())
+    if not ids:
+        return Reply("Usage: /forget <id> [id...], e.g. /forget 42")
+    await asyncio.to_thread(storage.supersede_memory, ids)
+    return Reply(f"♻️ Hidden from memory: {', '.join(f'#{i}' for i in ids)}")
 
 
 async def _discuss(msg: IncomingMessage, topic: str) -> Reply:
@@ -303,8 +323,8 @@ async def _resolve_question(discussion: dict, decision: str, author: str,
         # Another request resolved this question meanwhile; keep its result.
         current = await asyncio.to_thread(storage.open_discussion, discussion["chat_id"])
         return current, f"ℹ️ Question {index + 1} was already decided, keeping that decision."
-    await save_facts([f"{question}: {decision}"], author, replaces)
-    note = f"✅ Decided ({index + 1}/{len(questions)}): {decision}"
+    warnings = await save_facts([f"{question}: {decision}"], author, replaces)
+    note = "\n".join([f"✅ Decided ({index + 1}/{len(questions)}): {decision}", *warnings])
     if finished:
         return None, f"{note}\n🏁 That was the last question, the discussion is closed."
     return {**discussion, "current_index": next_index, "decisions": decisions}, note
@@ -370,8 +390,9 @@ async def _apply_tool_calls(msg: IncomingMessage, calls: list[tuple[str, dict]],
             discussion = None
             asked = None
     if facts:
-        await save_facts(facts, msg.sender, replaces)
+        warnings = await save_facts(facts, msg.sender, replaces)
         notes.append("🧠 Saved to project memory:\n" + "\n".join(f"• {fact}" for fact in facts))
+        notes += warnings
         if replaces:
             notes.append(f"♻️ Replaced outdated memory: {', '.join(f'#{i}' for i in replaces)}")
     if asked:
@@ -380,12 +401,31 @@ async def _apply_tool_calls(msg: IncomingMessage, calls: list[tuple[str, dict]],
     return notes, created
 
 
-async def save_facts(facts: list[str], author: str, replaces: list[int] | None = None) -> None:
+async def save_facts(facts: list[str], author: str, replaces: list[int] | None = None) -> list[str]:
+    """Save facts, skipping exact duplicates. Returns warnings about similar existing entries."""
+    replaces = replaces or []
     embeddings = await llm.embed_many(facts)
+    notes = []
     for fact, embedding in zip(facts, embeddings):
+        similar = [
+            m for m in await asyncio.to_thread(storage.search_memory, embedding, 3, SIMILAR_SIMILARITY)
+            if m["id"] not in replaces
+        ]
+        duplicate = next((m for m in similar if m["similarity"] >= DUPLICATE_SIMILARITY), None)
+        if duplicate:
+            notes.append(f"↩️ Already in memory as #{duplicate['id']}, not saved again: {_short(fact)}")
+            continue
         await asyncio.to_thread(storage.save_memory, fact, author, embedding)
+        for m in similar:
+            notes.append(f"⚠️ Similar to #{m['id']}: {_short(m['content'])}\n"
+                         f"If the new fact replaces it, send /forget {m['id']}")
     if replaces:
         await asyncio.to_thread(storage.supersede_memory, replaces)
+    return notes
+
+
+def _short(text: str, limit: int = 120) -> str:
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
 async def load_memory(text: str) -> list[dict]:

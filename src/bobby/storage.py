@@ -59,14 +59,11 @@ def save_memory(content: str, author: str, embedding: list[float], category: str
     ).execute()
 
 
-def search_memory(embedding: list[float], count: int = MEMORY_MATCH_COUNT) -> list[dict]:
+def search_memory(embedding: list[float], count: int = MEMORY_MATCH_COUNT,
+                  threshold: float = MEMORY_MATCH_THRESHOLD) -> list[dict]:
     res = client().rpc(
         "match_memory",
-        {
-            "query_embedding": embedding,
-            "match_threshold": MEMORY_MATCH_THRESHOLD,
-            "match_count": count,
-        },
+        {"query_embedding": embedding, "match_threshold": threshold, "match_count": count},
     ).execute()
     return res.data
 

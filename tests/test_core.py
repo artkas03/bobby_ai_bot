@@ -84,7 +84,7 @@ def test_facts_from_model_are_saved(monkeypatch):
     monkeypatch.setattr(core.storage, "save_message", lambda *a: None)
     monkeypatch.setattr(core.storage, "recent_messages", lambda: [])
     monkeypatch.setattr(core.storage, "open_prs", lambda: [])
-    monkeypatch.setattr(core.storage, "search_memory", lambda e: [])
+    monkeypatch.setattr(core.storage, "search_memory", lambda *a: [])
     monkeypatch.setattr(core.storage, "get_llm_config", lambda: {"model_name": "m", "api_key": "k"})
     monkeypatch.setattr(core.storage, "save_memory", lambda *a: saved.append(a))
     monkeypatch.setattr(core.storage, "open_discussion", lambda chat: None)
@@ -165,7 +165,7 @@ def _stub_answer_deps(monkeypatch, discussion=None, transcript=None, prompts=Non
                         lambda *a: saved_messages.append(a) if saved_messages is not None else None)
     monkeypatch.setattr(core.storage, "recent_messages", lambda: [])
     monkeypatch.setattr(core.storage, "open_prs", lambda: [])
-    monkeypatch.setattr(core.storage, "search_memory", lambda e: [])
+    monkeypatch.setattr(core.storage, "search_memory", lambda *a: store.get("similar", []))
     monkeypatch.setattr(core.storage, "all_memory", lambda: store.get("all_memory", []))
     monkeypatch.setattr(core.storage, "supersede_memory", lambda ids: store.setdefault("superseded", []).append(ids))
     monkeypatch.setattr(core.storage, "get_llm_config", lambda: {"model_name": "m", "api_key": "k"})
@@ -341,3 +341,26 @@ def test_export_memory_as_pdf(monkeypatch):
     _stub_answer_deps(monkeypatch, store=store)
     reply = asyncio.run(core.handle_message(IncomingMessage(chat_id="1", sender="A", text="/export memory pdf", is_private=False)))
     assert reply.files[0].name == "project-memory.pdf" and reply.files[0].data.startswith(b"%PDF")
+
+
+def test_remember_skips_duplicates_and_warns_about_similar(monkeypatch):
+    store = {"similar": [{"id": 42, "content": "Up to 10 players", "similarity": 0.99}]}
+    _stub_answer_deps(monkeypatch, store=store)
+    reply = asyncio.run(core.handle_message(IncomingMessage(chat_id="1", sender="A", text="/remember Up to 10 players", is_private=True)))
+    assert "Already in memory as #42" in reply.text and "memory" not in store
+
+    store["similar"] = [{"id": 42, "content": "Up to 10 players", "similarity": 0.9}]
+    reply = asyncio.run(core.handle_message(IncomingMessage(chat_id="1", sender="A", text="/remember Up to 8 players", is_private=True)))
+    assert len(store["memory"]) == 1
+    assert "Similar to #42" in reply.text and "/forget 42" in reply.text
+
+
+def test_forget_hides_entries(monkeypatch):
+    store = _stub_answer_deps(monkeypatch)
+    reply = asyncio.run(core.handle_message(IncomingMessage(chat_id="1", sender="A", text="/forget 42, #7", is_private=True)))
+    assert store["superseded"] == [[42, 7]]
+    assert reply.text == "♻️ Hidden from memory: #42, #7"
+
+
+def test_prompt_forbids_presenting_guesses_as_decisions():
+    assert "Never present a guess" in core.build_system_prompt([], [], [])

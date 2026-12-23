@@ -15,3 +15,10 @@ def test_pdf_with_cyrillic():
     pdf = render_file("summary.pdf", "# Итоги\n- **Тихие окраины** — степи\n__курсив__\n\ntext")
     assert pdf.name == "summary.pdf"
     assert pdf.data.startswith(b"%PDF")
+
+
+def test_pdf_handles_rules_nested_lists_and_double_dash():
+    from bobby.files import _inline
+    assert _inline("a -- b *c*") == "a – b __c__"
+    pdf = render_file("s.pdf", "# T\n- a\n  1. b\n    - c\n---\ntext")
+    assert pdf.data.startswith(b"%PDF")

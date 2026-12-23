@@ -9,7 +9,7 @@ HISTORY_LIMIT = 40
 # Upper bound for one discussion's messages passed to the model.
 DISCUSSION_MESSAGE_LIMIT = 1000
 MEMORY_MATCH_THRESHOLD = 0.45
-MEMORY_MATCH_COUNT = 8
+MEMORY_MATCH_COUNT = 30
 
 
 @lru_cache(maxsize=1)
@@ -59,16 +59,34 @@ def save_memory(content: str, author: str, embedding: list[float], category: str
     ).execute()
 
 
-def search_memory(embedding: list[float]) -> list[dict]:
+def search_memory(embedding: list[float], count: int = MEMORY_MATCH_COUNT) -> list[dict]:
     res = client().rpc(
         "match_memory",
         {
             "query_embedding": embedding,
             "match_threshold": MEMORY_MATCH_THRESHOLD,
-            "match_count": MEMORY_MATCH_COUNT,
+            "match_count": count,
         },
     ).execute()
     return res.data
+
+
+def all_memory() -> list[dict]:
+    """Every current (not superseded) memory entry, oldest first."""
+    res = (
+        client()
+        .table("project_memory")
+        .select("id, category, content, author, created_at")
+        .is_("superseded_at", "null")
+        .order("created_at")
+        .execute()
+    )
+    return res.data
+
+
+def supersede_memory(ids: list[int]) -> None:
+    """Mark entries as outdated; they stay in the table but are no longer shown to the model."""
+    client().table("project_memory").update({"superseded_at": _now()}).in_("id", ids).execute()
 
 
 def open_prs() -> list[dict]:
@@ -117,6 +135,19 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def latest_discussion(chat_id: str) -> dict | None:
+    res = (
+        client()
+        .table("discussions")
+        .select("*")
+        .eq("chat_id", chat_id)
+        .order("started_at", desc=True)
+        .limit(1)
+        .execute()
+    )
+    return res.data[0] if res.data else None
+
+
 def open_discussion(chat_id: str) -> dict | None:
     res = (
         client()
@@ -141,13 +172,27 @@ def start_discussion(chat_id: str, topic: str, questions: list[str]) -> dict:
     return res.data[0]
 
 
-def advance_discussion(discussion_id: int, current_index: int, decisions: list[dict], finished: bool) -> None:
-    """Move to the question at ``current_index``; its transcript starts now."""
+def advance_discussion(discussion_id: int, expected_index: int, next_index: int,
+                       decisions: list[dict], finished: bool) -> bool:
+    """Move from question ``expected_index`` to ``next_index``; its transcript starts now.
+
+    Returns False if another request already moved the discussion on (two overlapping webhook
+    calls), so a stale request can't roll the counter back.
+    """
     now = _now()
-    update = {"current_index": current_index, "decisions": decisions, "question_started_at": now}
+    update = {"current_index": next_index, "decisions": decisions, "question_started_at": now}
     if finished:
         update.update({"status": "closed", "closed_at": now})
-    client().table("discussions").update(update).eq("id", discussion_id).execute()
+    res = (
+        client()
+        .table("discussions")
+        .update(update)
+        .eq("id", discussion_id)
+        .eq("current_index", expected_index)
+        .eq("status", "open")
+        .execute()
+    )
+    return bool(res.data)
 
 
 def close_discussion(discussion_id: int, summary: str) -> None:

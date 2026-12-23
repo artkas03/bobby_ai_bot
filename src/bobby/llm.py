@@ -54,11 +54,18 @@ def _tool(name: str, description: str, properties: dict, required: list[str]) ->
     }
 
 
+REPLACES_PARAM = {
+    "type": "array",
+    "items": {"type": "integer"},
+    "description": "Ids (#N) of memory entries this makes outdated; they are hidden from now on",
+}
+
 SAVE_TO_MEMORY_TOOL = _tool(
     "save_to_memory",
     "Save facts to the team's long-term project memory. Each fact must be one self-contained "
-    "statement that makes sense without the original message or file.",
-    {"facts": {"type": "array", "items": {"type": "string"}}},
+    "statement that makes sense without the original message or file. If a fact changes an "
+    "earlier entry, list that entry's id in replaces.",
+    {"facts": {"type": "array", "items": {"type": "string"}}, "replaces": REPLACES_PARAM},
     ["facts"],
 )
 
@@ -79,7 +86,10 @@ RESOLVE_QUESTION_TOOL = _tool(
     "Record the team's answer to the current discussion question, save it to memory and move to "
     "the next question, all in one step. Call it whenever a message gives the answer to the current "
     "question or asks to remember it and move on. Put the full answer in one decision.",
-    {"decision": {"type": "string", "description": "The agreed answer, self-contained"}},
+    {
+        "decision": {"type": "string", "description": "The agreed answer, self-contained"},
+        "replaces": REPLACES_PARAM,
+    },
     ["decision"],
 )
 
@@ -94,7 +104,7 @@ SAVE_UNRELATED_TO_MEMORY_TOOL = _tool(
     "save_to_memory",
     "Save facts that are NOT the answer to the current discussion question, e.g. from a shared file. "
     "Never use it for the current question: resolve_question saves that answer itself.",
-    {"facts": {"type": "array", "items": {"type": "string"}}},
+    {"facts": {"type": "array", "items": {"type": "string"}}, "replaces": REPLACES_PARAM},
     ["facts"],
 )
 

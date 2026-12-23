@@ -13,7 +13,7 @@ def test_parse_command():
 def test_build_system_prompt_with_empty_data():
     prompt = core.build_system_prompt([], [], [])
     assert "No open PRs." in prompt
-    assert "No relevant entries." in prompt
+    assert "Nothing saved yet." in prompt
 
 
 def test_set_key_in_group_is_refused_and_deleted(monkeypatch):
@@ -88,6 +88,7 @@ def test_facts_from_model_are_saved(monkeypatch):
     monkeypatch.setattr(core.storage, "get_llm_config", lambda: {"model_name": "m", "api_key": "k"})
     monkeypatch.setattr(core.storage, "save_memory", lambda *a: saved.append(a))
     monkeypatch.setattr(core.storage, "open_discussion", lambda chat: None)
+    monkeypatch.setattr(core.storage, "all_memory", lambda: [])
 
     msg = IncomingMessage(chat_id="1", sender="A", text="add to project knowledge", is_private=True,
                           load_attachments=attachments)
@@ -165,20 +166,25 @@ def _stub_answer_deps(monkeypatch, discussion=None, transcript=None, prompts=Non
     monkeypatch.setattr(core.storage, "recent_messages", lambda: [])
     monkeypatch.setattr(core.storage, "open_prs", lambda: [])
     monkeypatch.setattr(core.storage, "search_memory", lambda e: [])
+    monkeypatch.setattr(core.storage, "all_memory", lambda: store.get("all_memory", []))
+    monkeypatch.setattr(core.storage, "supersede_memory", lambda ids: store.setdefault("superseded", []).append(ids))
     monkeypatch.setattr(core.storage, "get_llm_config", lambda: {"model_name": "m", "api_key": "k"})
     monkeypatch.setattr(core.storage, "open_discussion", lambda chat: discussion)
+    monkeypatch.setattr(core.storage, "latest_discussion", lambda chat: discussion)
     monkeypatch.setattr(core.storage, "messages_since", lambda chat, since: transcript or [])
     monkeypatch.setattr(core.storage, "save_memory", lambda *a: store.setdefault("memory", []).append(a))
     monkeypatch.setattr(core.storage, "start_discussion",
                         lambda *a: store.setdefault("started", []).append(a) or
                         {"id": 1, "topic": a[1], "questions": a[2], "current_index": 0, "decisions": []})
-    monkeypatch.setattr(core.storage, "advance_discussion", lambda *a: store.setdefault("advanced", []).append(a))
+    monkeypatch.setattr(core.storage, "advance_discussion",
+                        lambda *a: store.setdefault("advanced", []).append(a) or store.get("advance_ok", True))
     monkeypatch.setattr(core.storage, "close_discussion", lambda *a: store.setdefault("closed", []).append(a))
     return store
 
 
 def _discussion(index=0, questions=("Engine?", "Camera?")):
-    return {"id": 7, "topic": "Tech", "questions": list(questions), "current_index": index,
+    return {"id": 7, "chat_id": "1", "topic": "Tech", "status": "open", "questions": list(questions),
+            "current_index": index,
             "decisions": [], "question_started_at": "2026-12-22T00:00:00Z"}
 
 
@@ -217,7 +223,7 @@ def test_model_resolves_question_and_moves_on(monkeypatch):
     store = _stub_answer_deps(monkeypatch, discussion=_discussion(), completion=completion)
     msg = IncomingMessage(chat_id="1", sender="Artem", text="@bobby_bot decided?", is_private=False, mentions_bot=True)
     reply = asyncio.run(core.handle_message(msg))
-    assert store["advanced"] == [(7, 1, [{"question": "Engine?", "decision": "Unity"}], False)]
+    assert store["advanced"] == [(7, 0, 1, [{"question": "Engine?", "decision": "Unity"}], False)]
     assert store["memory"][0][0] == "Engine?: Unity"
     assert "Decided (1/2): Unity" in reply.text
     assert reply.text.endswith("❓ Next question (2/2): Camera?")
@@ -227,7 +233,7 @@ def test_last_question_closes_discussion(monkeypatch):
     store = _stub_answer_deps(monkeypatch, discussion=_discussion(index=1))
     msg = IncomingMessage(chat_id="1", sender="Artem", text="/next Third person", is_private=False)
     reply = asyncio.run(core.handle_message(msg))
-    assert store["advanced"][0][3] is True
+    assert store["advanced"][0][4] is True
     assert "last question" in reply.text
 
 
@@ -289,3 +295,49 @@ def test_model_creates_file(monkeypatch):
     assert [f.name for f in reply.files] == ["plan.pdf"]
     assert reply.files[0].data.startswith(b"%PDF")
     assert "📎 plan.pdf" in reply.text
+
+
+def test_stale_request_does_not_roll_back_counter(monkeypatch):
+    store = {"advance_ok": False}
+    _stub_answer_deps(monkeypatch, discussion=_discussion(index=1), store=store)
+    reply = asyncio.run(core.handle_message(IncomingMessage(chat_id="1", sender="A", text="/next X", is_private=False)))
+    assert "already decided" in reply.text
+    assert "memory" not in store
+
+
+def test_whole_memory_with_ids_and_dates_goes_into_prompt(monkeypatch):
+    prompts = []
+    store = {"all_memory": [
+        {"id": 3, "category": "decision", "content": "4-6 players", "author": "A", "created_at": "2026-12-20T10:00:00Z"},
+        {"id": 9, "category": "decision", "content": "Up to 10 players", "author": "B", "created_at": "2026-12-23T10:00:00Z"},
+    ]}
+    _stub_answer_deps(monkeypatch, prompts=prompts, store=store)
+    asyncio.run(core.handle_message(IncomingMessage(chat_id="1", sender="A", text="how many?", is_private=True)))
+    assert "#3 [2026-12-20] (decision, by A) 4-6 players" in prompts[0]
+    assert "#9 [2026-12-23] (decision, by B) Up to 10 players" in prompts[0]
+
+
+def test_saving_with_replaces_supersedes_old_entries(monkeypatch):
+    completion = core.llm.Completion("ok", [("save_to_memory", {"facts": ["Up to 10 players"], "replaces": ["#3", 5]})])
+    store = _stub_answer_deps(monkeypatch, completion=completion)
+    reply = asyncio.run(core.handle_message(IncomingMessage(chat_id="1", sender="A", text="10 now", is_private=True)))
+    assert store["superseded"] == [[3, 5]]
+    assert "Replaced outdated memory: #3, #5" in reply.text
+
+
+def test_export_discussion_lists_every_question(monkeypatch):
+    d = _discussion(index=1)
+    d["decisions"] = [{"question": "Engine?", "decision": "Godot"}, {"question": "Engine?", "decision": "Unity"}]
+    _stub_answer_deps(monkeypatch, discussion=d)
+    reply = asyncio.run(core.handle_message(IncomingMessage(chat_id="1", sender="A", text="/export", is_private=False)))
+    text = reply.files[0].data.decode()
+    assert reply.files[0].name == "discussion-7.md"
+    assert "Decided: 1 of 2" in text
+    assert "## 1. Engine?\nUnity" in text and "## 2. Camera?\n__Not decided__" in text
+
+
+def test_export_memory_as_pdf(monkeypatch):
+    store = {"all_memory": [{"id": 1, "category": "decision", "content": "Лес", "author": "A", "created_at": "2026-12-23"}]}
+    _stub_answer_deps(monkeypatch, store=store)
+    reply = asyncio.run(core.handle_message(IncomingMessage(chat_id="1", sender="A", text="/export memory pdf", is_private=False)))
+    assert reply.files[0].name == "project-memory.pdf" and reply.files[0].data.startswith(b"%PDF")

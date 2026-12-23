@@ -58,6 +58,15 @@ CLOSING_REQUEST = (
     "The discussion is over. Write a short summary: decisions made, open questions, and who owns them."
 )
 
+# Up to this size the whole project memory goes into the prompt; beyond it, the newest entries
+# plus the ones most similar to the question.
+MAX_MEMORY_CHARS = 120_000
+MEMORY_RULES = (
+    "Memory entries are numbered (#id) and dated. If two entries conflict, the newer one wins. "
+    "When you save a decision that changes an earlier entry, pass that entry's id in replaces, so "
+    "the outdated one is hidden."
+)
+
 # Transcripts longer than this keep only their latest messages.
 MAX_TRANSCRIPT_CHARS = 150_000
 UPCOMING_QUESTIONS_SHOWN = 3
@@ -70,6 +79,8 @@ HELP_TEXT = (
     "start, tag me again to check if you've decided. Manual commands:\n"
     "/discuss <topic> - start a discussion; attach or reply to a question list to use it\n"
     "/question - show the current question\n"
+    "/export [pdf] - all questions and decisions of the latest discussion as a file\n"
+    "/export memory [pdf] - the whole project memory as a file\n"
     "/next [decision] - close the current question (with your wording of the decision, if given)\n"
     "/done - end the discussion and summarize it\n"
     "/set_key <provider> <api_key> - switch the LLM (DM only). "
@@ -149,6 +160,8 @@ async def handle_message(msg: IncomingMessage) -> Reply | None:
             return Reply(HELP_TEXT)
         if name == "discuss":
             return await _discuss(msg, args)
+        if name == "export":
+            return await _export(msg, args)
         if name == "question":
             return await _current_question(msg)
         if name == "next":
@@ -205,6 +218,44 @@ async def _discuss(msg: IncomingMessage, topic: str) -> Reply:
     return await _answer(msg, text=request)
 
 
+async def _export(msg: IncomingMessage, args: str) -> Reply:
+    words = args.lower().split()
+    extension = "pdf" if "pdf" in words else "md"
+    if "memory" in words:
+        memories = await asyncio.to_thread(storage.all_memory)
+        markdown = export_memory(memories)
+        name = f"project-memory.{extension}"
+    else:
+        discussion = await asyncio.to_thread(storage.latest_discussion, msg.chat_id)
+        if not discussion:
+            return Reply("There are no discussions in this chat yet.")
+        markdown = export_discussion(discussion)
+        name = f"discussion-{discussion['id']}.{extension}"
+    return Reply(f"📤 {name}", files=[render_file(name, markdown)])
+
+
+def export_discussion(discussion: dict) -> str:
+    """All questions with their latest decision, straight from the database."""
+    answers = {d["question"]: d["decision"] for d in discussion.get("decisions", [])}
+    questions = discussion["questions"]
+    decided = sum(1 for q in questions if q in answers)
+    lines = [
+        f"# {discussion['topic']}",
+        "",
+        f"Status: {discussion['status']}. Decided: {decided} of {len(questions)}.",
+        "",
+    ]
+    for number, question in enumerate(questions, start=1):
+        lines += [f"## {number}. {question}", answers.get(question, "__Not decided__"), ""]
+    return "\n".join(lines)
+
+
+def export_memory(memories: list[dict]) -> str:
+    lines = ["# Project memory", ""]
+    lines += [f"- {format_memory(m)}" for m in memories]
+    return "\n".join(lines)
+
+
 async def _current_question(msg: IncomingMessage) -> Reply:
     discussion = await asyncio.to_thread(storage.open_discussion, msg.chat_id)
     if not discussion:
@@ -236,7 +287,8 @@ async def _done(msg: IncomingMessage, note: str) -> Reply:
     return Reply(f"🏁 Discussion closed: {discussion['topic']}\n\n{summary.text}", files=summary.files)
 
 
-async def _resolve_question(discussion: dict, decision: str, author: str) -> tuple[dict | None, str]:
+async def _resolve_question(discussion: dict, decision: str, author: str,
+                            replaces: list[int] | None = None) -> tuple[dict | None, str]:
     """Record the decision, save it to memory and move on. Returns the discussion (None if finished)."""
     questions = discussion["questions"]
     index = discussion["current_index"]
@@ -244,8 +296,14 @@ async def _resolve_question(discussion: dict, decision: str, author: str) -> tup
     decisions = [*discussion.get("decisions", []), {"question": question, "decision": decision}]
     next_index = index + 1
     finished = next_index >= len(questions)
-    await asyncio.to_thread(storage.advance_discussion, discussion["id"], next_index, decisions, finished)
-    await save_facts([f"{question}: {decision}"], author)
+    moved = await asyncio.to_thread(
+        storage.advance_discussion, discussion["id"], index, next_index, decisions, finished
+    )
+    if not moved:
+        # Another request resolved this question meanwhile; keep its result.
+        current = await asyncio.to_thread(storage.open_discussion, discussion["chat_id"])
+        return current, f"ℹ️ Question {index + 1} was already decided, keeping that decision."
+    await save_facts([f"{question}: {decision}"], author, replaces)
     note = f"✅ Decided ({index + 1}/{len(questions)}): {decision}"
     if finished:
         return None, f"{note}\n🏁 That was the last question, the discussion is closed."
@@ -262,14 +320,25 @@ def _clean_strings(value) -> list[str]:
     return [v.strip() for v in value or [] if isinstance(v, str) and v.strip()]
 
 
+def _clean_ids(value) -> list[int]:
+    ids = []
+    for v in value or []:
+        try:
+            ids.append(int(str(v).lstrip("#")))
+        except ValueError:
+            continue
+    return ids
+
+
 async def _apply_tool_calls(msg: IncomingMessage, calls: list[tuple[str, dict]],
                             discussion: dict | None) -> tuple[list[str], list[GeneratedFile]]:
     """Run what the model asked for. Returns notes to append to the reply and files to send."""
-    notes, facts, created = [], [], []
+    notes, facts, created, replaces = [], [], [], []
     asked = None  # discussion whose new current question must be shown
     for name, args in calls:
         if name == "save_to_memory":
             facts += _clean_strings(args.get("facts"))
+            replaces += _clean_ids(args.get("replaces"))
         elif name == "start_discussion":
             topic = str(args.get("topic") or "Discussion").strip()
             questions = _clean_strings(args.get("questions")) or [topic]
@@ -279,8 +348,11 @@ async def _apply_tool_calls(msg: IncomingMessage, calls: list[tuple[str, dict]],
         elif name == "resolve_question" and discussion:
             decision = str(args.get("decision") or "").strip()
             if decision:
-                discussion, note = await _resolve_question(discussion, decision, msg.sender)
+                old = _clean_ids(args.get("replaces"))
+                discussion, note = await _resolve_question(discussion, decision, msg.sender, old)
                 notes.append(note)
+                if old:
+                    notes.append(f"♻️ Replaced outdated memory: {', '.join(f'#{i}' for i in old)}")
                 asked = discussion
         elif name == "create_file":
             filename = str(args.get("filename") or "")
@@ -298,18 +370,39 @@ async def _apply_tool_calls(msg: IncomingMessage, calls: list[tuple[str, dict]],
             discussion = None
             asked = None
     if facts:
-        await save_facts(facts, msg.sender)
+        await save_facts(facts, msg.sender, replaces)
         notes.append("🧠 Saved to project memory:\n" + "\n".join(f"• {fact}" for fact in facts))
+        if replaces:
+            notes.append(f"♻️ Replaced outdated memory: {', '.join(f'#{i}' for i in replaces)}")
     if asked:
         # Models often return only the tool call with no text, so always show the question.
         notes.append(question_line(asked, "Next question" if asked.get("decisions") else "Question"))
     return notes, created
 
 
-async def save_facts(facts: list[str], author: str) -> None:
+async def save_facts(facts: list[str], author: str, replaces: list[int] | None = None) -> None:
     embeddings = await llm.embed_many(facts)
     for fact, embedding in zip(facts, embeddings):
         await asyncio.to_thread(storage.save_memory, fact, author, embedding)
+    if replaces:
+        await asyncio.to_thread(storage.supersede_memory, replaces)
+
+
+async def load_memory(text: str) -> list[dict]:
+    """The whole memory if it fits in the prompt, else the newest entries plus the most relevant."""
+    memories = await asyncio.to_thread(storage.all_memory)
+    if sum(len(m["content"]) for m in memories) <= MAX_MEMORY_CHARS:
+        return memories
+    relevant = await asyncio.to_thread(storage.search_memory, await llm.embed(text))
+    chosen = {m["id"]: m for m in relevant}
+    size = sum(len(m["content"]) for m in chosen.values())
+    for m in reversed(memories):
+        if size + len(m["content"]) > MAX_MEMORY_CHARS:
+            break
+        chosen.setdefault(m["id"], m)
+        size += len(m["content"])
+    by_id = {m["id"]: m for m in memories}
+    return sorted(chosen.values(), key=lambda m: by_id.get(m["id"], m).get("created_at", ""))
 
 
 async def _answer(msg: IncomingMessage, text: str | None = None,
@@ -318,14 +411,13 @@ async def _answer(msg: IncomingMessage, text: str | None = None,
     await msg.notify_processing()
     if attachments is None:
         attachments = await msg.load_attachments()
-    history, prs, embedding, cfg, discussion = await asyncio.gather(
+    history, prs, memories, cfg, discussion = await asyncio.gather(
         asyncio.to_thread(storage.recent_messages),
         asyncio.to_thread(storage.open_prs),
-        llm.embed(text),
+        load_memory(text),
         asyncio.to_thread(storage.get_llm_config),
         asyncio.to_thread(storage.open_discussion, msg.chat_id),
     )
-    memories = await asyncio.to_thread(storage.search_memory, embedding)
     transcript = None
     if discussion:
         transcript = await asyncio.to_thread(
@@ -385,6 +477,11 @@ def build_user_content(text: str, attachments: list[Attachment]) -> list[dict]:
     return parts
 
 
+def format_memory(m: dict) -> str:
+    date = str(m.get("created_at") or "")[:10]
+    return f"#{m['id']} [{date}] ({m['category']}, by {m['author']}) {m['content']}"
+
+
 def format_messages(messages: list[dict]) -> str:
     return "\n".join(
         f"{m['sender_name']}{' (in DM)' if m['is_private'] else ''}: {m['message_text']}"
@@ -424,13 +521,12 @@ def build_system_prompt(history: list[dict], prs: list[dict], memories: list[dic
     open_prs = "\n".join(
         f"PR #{p['pr_number']} ({p['author']}): {p['title']} - {p['summary']}" for p in prs
     ) or "No open PRs."
-    memory_text = "\n".join(
-        f"[{m['category']}] {m['content']} (by {m['author']})" for m in memories
-    ) or "No relevant entries."
+    memory_text = "\n".join(format_memory(m) for m in memories) or "Nothing saved yet."
     sections = [
         SYSTEM_PROMPT,
         f"You are {BOT_NAME}; lines from {BOT_NAME} in the history are your own earlier answers.",
-        f"=== AGREED DECISIONS AND KNOWLEDGE (VECTOR MEMORY) ===\n{memory_text}",
+        MEMORY_RULES,
+        f"=== PROJECT MEMORY: AGREED DECISIONS AND KNOWLEDGE ===\n{memory_text}",
         f"=== OPEN PULL REQUESTS ===\n{open_prs}",
         f"=== RECENT MESSAGES (ALL CHATS) ===\n{recent_chat}",
     ]

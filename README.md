@@ -10,8 +10,9 @@ problems and suggests who should resolve them.
 
 - **Contradiction checks.** Every answer is grounded in recent chat history, the team's saved
   decisions and the list of open PRs.
-- **Project memory.** `/remember <fact>` stores a decision as a vector embedding; relevant facts
-  are retrieved by semantic search (pgvector) when someone asks a question.
+- **Project memory.** `/remember <fact>` and agreed decisions are stored with dates. The whole
+  memory goes into every answer (with a semantic-search fallback once it grows too large), newer
+  entries win over older ones, and the model hides entries a new decision makes outdated.
 - **Learns from files.** Text files (Markdown, code, configs), images and PDFs attached to a
   message, to its album, or to the message you reply to are passed to the model. Bobby saves the
   key facts from project documents to memory and relies on them in later answers.
@@ -58,6 +59,8 @@ GitHub ────webhook──▶ platforms/github.py ───┘      │
 | `/remember` with files | Save the key facts from the attached or replied-to files |
 | `/set_key <provider> <api_key>` | Switch the LLM. DM only; the message is deleted right away. Providers: `gemini`, `claude`, `openai`, `opensource`, or a full LiteLLM model id |
 | `/discuss <topic>` | Start a discussion by hand; attach or reply to a question list to use it |
+| `/export [pdf]` | All questions and decisions of the latest discussion as a file, straight from the database |
+| `/export memory [pdf]` | The whole project memory as a file |
 | `/question` | Show the current question of the open discussion |
 | `/next [decision]` | Close the current question, with your wording of the decision if given |
 | `/done [note]` | End the discussion and post a summary |

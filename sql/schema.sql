@@ -28,7 +28,8 @@ create table if not exists project_memory (
     content     text not null,
     author      text not null,
     embedding   vector(768) not null,
-    created_at  timestamptz not null default now()
+    created_at  timestamptz not null default now(),
+    superseded_at timestamptz  -- set when a newer entry replaces this one
 );
 
 -- Filled by the GitHub webhook (src/bobby/platforms/github.py).
@@ -77,18 +78,19 @@ create table if not exists discussions (
 create unique index if not exists discussions_one_open_per_chat on discussions (chat_id) where status = 'open';
 create index if not exists chat_history_chat_created_idx on chat_history (chat_id, created_at);
 
--- Cosine-similarity search over project memory.
+-- Cosine-similarity search over current project memory.
 create or replace function match_memory(
     query_embedding vector(768),
     match_threshold float,
     match_count int
 )
-returns table (id bigint, category text, content text, author text, similarity float)
+returns table (id bigint, category text, content text, author text, created_at timestamptz, similarity float)
 language sql stable
 as $$
-    select id, category, content, author, 1 - (embedding <=> query_embedding) as similarity
+    select id, category, content, author, created_at, 1 - (embedding <=> query_embedding) as similarity
     from project_memory
-    where 1 - (embedding <=> query_embedding) > match_threshold
+    where superseded_at is null
+      and 1 - (embedding <=> query_embedding) > match_threshold
     order by embedding <=> query_embedding
     limit match_count;
 $$;

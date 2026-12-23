@@ -56,6 +56,7 @@ GitHub ────webhook──▶ platforms/github.py ───┘      │
 | `/remember` with files | Save the key facts from the attached or replied-to files |
 | `/set_key <provider> <api_key>` | Switch the LLM. DM only; the message is deleted right away. Providers: `gemini`, `claude`, `openai`, `opensource`, or a full LiteLLM model id |
 | `/discuss <topic>` | Start a discussion by hand; attach or reply to a question list to use it |
+| `/question` | Show the current question of the open discussion |
 | `/next [decision]` | Close the current question, with your wording of the decision if given |
 | `/done [note]` | End the discussion and post a summary |
 | `/help` | List commands |

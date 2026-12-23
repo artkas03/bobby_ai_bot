@@ -42,8 +42,13 @@ DISCUSSION_RULES = (
     "a recommendation, challenge vague or risky answers, and point out conflicts with earlier "
     "decisions.\n"
     "- Each time you're asked, judge from the messages whether the team reached a clear decision on "
-    "the current question. If yes: state the decision, call resolve_question, and ask the next "
-    "question. If not: say what is still unresolved and what would settle it.\n"
+    "the current question. If yes: call resolve_question with the decision. If not: say what is "
+    "still unresolved and what would settle it.\n"
+    "- A message that answers the current question, or says to remember the answer and move on "
+    "(\"remember it and let's continue\"), means the question is decided: call resolve_question in "
+    "this same answer. Don't call save_to_memory for it; resolve_question already saves it.\n"
+    "- The next question is shown to the team automatically after resolve_question; you may "
+    "comment on it, but don't copy it word for word.\n"
     "- If people disagree, sum up both positions; don't decide for them.\n"
     "- Call end_discussion if users want to stop or switch to something else."
 )
@@ -63,6 +68,7 @@ HELP_TEXT = (
     "Discussions open and move on by themselves: tag me with a question or a question list to "
     "start, tag me again to check if you've decided. Manual commands:\n"
     "/discuss <topic> - start a discussion; attach or reply to a question list to use it\n"
+    "/question - show the current question\n"
     "/next [decision] - close the current question (with your wording of the decision, if given)\n"
     "/done - end the discussion and summarize it\n"
     "/set_key <provider> <api_key> - switch the LLM (DM only). "
@@ -141,6 +147,8 @@ async def handle_message(msg: IncomingMessage) -> Reply | None:
             return Reply(HELP_TEXT)
         if name == "discuss":
             return await _discuss(msg, args)
+        if name == "question":
+            return await _current_question(msg)
         if name == "next":
             return await _next(msg, args)
         if name == "done":
@@ -195,6 +203,13 @@ async def _discuss(msg: IncomingMessage, topic: str) -> Reply:
     return Reply(await _answer(msg, text=request))
 
 
+async def _current_question(msg: IncomingMessage) -> Reply:
+    discussion = await asyncio.to_thread(storage.open_discussion, msg.chat_id)
+    if not discussion:
+        return Reply("There is no open discussion in this chat.")
+    return Reply(f"🗣 {discussion['topic']}\n{question_line(discussion)}")
+
+
 async def _next(msg: IncomingMessage, decision: str) -> Reply:
     discussion = await asyncio.to_thread(storage.open_discussion, msg.chat_id)
     if not discussion:
@@ -206,8 +221,7 @@ async def _next(msg: IncomingMessage, decision: str) -> Reply:
     discussion, note = await _resolve_question(discussion, decision, msg.sender)
     if discussion is None:
         return Reply(note)
-    upcoming = discussion["questions"][discussion["current_index"]]
-    return Reply(f"{note}\n\n❓ Next question: {upcoming}")
+    return Reply(f"{note}\n\n{question_line(discussion, 'Next question')}")
 
 
 async def _done(msg: IncomingMessage, note: str) -> Reply:
@@ -236,6 +250,12 @@ async def _resolve_question(discussion: dict, decision: str, author: str) -> tup
     return {**discussion, "current_index": next_index, "decisions": decisions}, note
 
 
+def question_line(discussion: dict, label: str = "Question") -> str:
+    questions = discussion["questions"]
+    index = discussion["current_index"]
+    return f"❓ {label} ({index + 1}/{len(questions)}): {questions[index]}"
+
+
 def _clean_strings(value) -> list[str]:
     return [v.strip() for v in value or [] if isinstance(v, str) and v.strip()]
 
@@ -244,6 +264,7 @@ async def _apply_tool_calls(msg: IncomingMessage, calls: list[tuple[str, dict]],
                             discussion: dict | None) -> list[str]:
     """Run what the model asked for and return notes to append to the reply."""
     notes, facts = [], []
+    asked = None  # discussion whose new current question must be shown
     for name, args in calls:
         if name == "save_to_memory":
             facts += _clean_strings(args.get("facts"))
@@ -252,18 +273,24 @@ async def _apply_tool_calls(msg: IncomingMessage, calls: list[tuple[str, dict]],
             questions = _clean_strings(args.get("questions")) or [topic]
             discussion = await asyncio.to_thread(storage.start_discussion, msg.chat_id, topic, questions)
             notes.append(f"🗣 Discussion opened: {topic} ({len(questions)} questions)")
+            asked = discussion
         elif name == "resolve_question" and discussion:
             decision = str(args.get("decision") or "").strip()
             if decision:
                 discussion, note = await _resolve_question(discussion, decision, msg.sender)
                 notes.append(note)
+                asked = discussion
         elif name == "end_discussion" and discussion:
             await asyncio.to_thread(storage.close_discussion, discussion["id"], str(args.get("summary") or ""))
             notes.append(f"🏁 Discussion closed: {discussion['topic']}")
             discussion = None
+            asked = None
     if facts:
         await save_facts(facts, msg.sender)
         notes.append("🧠 Saved to project memory:\n" + "\n".join(f"• {fact}" for fact in facts))
+    if asked:
+        # Models often return only the tool call with no text, so always show the question.
+        notes.append(question_line(asked, "Next question" if asked.get("decisions") else "Question"))
     return notes
 
 
@@ -299,7 +326,8 @@ async def _answer(msg: IncomingMessage, text: str | None = None,
         request = f"(In reply to {msg.reply_context})\n{request}"
     content = build_user_content(request, attachments)
     try:
-        result = await llm.complete(cfg["model_name"], cfg["api_key"], prompt, content, tools=llm.ALL_TOOLS)
+        result = await llm.complete(cfg["model_name"], cfg["api_key"], prompt, content,
+                                    tools=llm.TOOLS_IN_DISCUSSION if discussion else llm.TOOLS_WITHOUT_DISCUSSION)
     except llm.ModelsUnavailableError as error:
         return f"⏳ The models are overloaded right now ({', '.join(error.models)}). Try again in a minute."
     except Exception:

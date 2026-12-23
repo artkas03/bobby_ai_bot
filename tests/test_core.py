@@ -199,6 +199,7 @@ def test_model_opens_discussion_from_a_tag(monkeypatch):
     reply = asyncio.run(core.handle_message(msg))
     assert store["started"] == [("1", "Tech", ["Engine?", "Camera?"])]
     assert "Discussion opened: Tech (2 questions)" in reply.text
+    assert reply.text.endswith("❓ Question (1/2): Engine?")
 
 
 def test_discussion_prompt_has_current_question_and_whole_transcript(monkeypatch):
@@ -219,6 +220,7 @@ def test_model_resolves_question_and_moves_on(monkeypatch):
     assert store["advanced"] == [(7, 1, [{"question": "Engine?", "decision": "Unity"}], False)]
     assert store["memory"][0][0] == "Engine?: Unity"
     assert "Decided (1/2): Unity" in reply.text
+    assert reply.text.endswith("❓ Next question (2/2): Camera?")
 
 
 def test_last_question_closes_discussion(monkeypatch):
@@ -233,7 +235,7 @@ def test_manual_next_shows_next_question(monkeypatch):
     _stub_answer_deps(monkeypatch, discussion=_discussion())
     msg = IncomingMessage(chat_id="1", sender="Artem", text="/next Unity", is_private=False)
     reply = asyncio.run(core.handle_message(msg))
-    assert reply.text.endswith("Next question: Camera?")
+    assert reply.text.endswith("❓ Next question (2/2): Camera?")
 
 
 def test_done_closes_with_summary(monkeypatch):
@@ -248,3 +250,33 @@ def test_long_transcript_keeps_latest_messages():
     text = core.format_transcript(messages)
     assert text.startswith("[...earlier messages omitted...]")
     assert len(text) <= core.MAX_TRANSCRIPT_CHARS + 100
+
+
+def test_question_command_shows_current_question(monkeypatch):
+    _stub_answer_deps(monkeypatch, discussion=_discussion(index=1))
+    reply = asyncio.run(core.handle_message(IncomingMessage(chat_id="1", sender="A", text="/question", is_private=False)))
+    assert reply.text == "🗣 Tech\n❓ Question (2/2): Camera?"
+
+
+def test_tool_only_answer_still_shows_first_question(monkeypatch):
+    completion = core.llm.Completion("", [("start_discussion", {"topic": "GDD", "questions": ["Genre?"]})])
+    _stub_answer_deps(monkeypatch, completion=completion)
+    msg = IncomingMessage(chat_id="1", sender="A", text="@bobby_bot here is the list", is_private=False,
+                          mentions_bot=True)
+    reply = asyncio.run(core.handle_message(msg))
+    assert reply.text == "🗣 Discussion opened: GDD (1 questions)\n\n❓ Question (1/1): Genre?"
+
+
+def test_tools_depend_on_open_discussion(monkeypatch):
+    seen = []
+
+    async def capture(model, key, prompt, content, tools=None):
+        seen.append([t["function"]["name"] for t in tools])
+        return core.llm.Completion("ok")
+
+    for discussion in (None, _discussion()):
+        _stub_answer_deps(monkeypatch, discussion=discussion)
+        monkeypatch.setattr(core.llm, "complete", capture)
+        asyncio.run(core.handle_message(IncomingMessage(chat_id="1", sender="A", text="hi", is_private=True)))
+    assert seen[0] == ["save_to_memory", "start_discussion"]
+    assert seen[1] == ["resolve_question", "end_discussion", "save_to_memory"]

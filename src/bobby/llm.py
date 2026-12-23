@@ -76,8 +76,9 @@ START_DISCUSSION_TOOL = _tool(
 
 RESOLVE_QUESTION_TOOL = _tool(
     "resolve_question",
-    "Close the current question when the discussion shows a clear decision everyone agreed to. "
-    "The decision is saved to memory and the discussion moves to the next question.",
+    "Record the team's answer to the current discussion question, save it to memory and move to "
+    "the next question, all in one step. Call it whenever a message gives the answer to the current "
+    "question or asks to remember it and move on. Put the full answer in one decision.",
     {"decision": {"type": "string", "description": "The agreed answer, self-contained"}},
     ["decision"],
 )
@@ -89,7 +90,17 @@ END_DISCUSSION_TOOL = _tool(
     ["summary"],
 )
 
-ALL_TOOLS = [SAVE_TO_MEMORY_TOOL, START_DISCUSSION_TOOL, RESOLVE_QUESTION_TOOL, END_DISCUSSION_TOOL]
+SAVE_UNRELATED_TO_MEMORY_TOOL = _tool(
+    "save_to_memory",
+    "Save facts that are NOT the answer to the current discussion question, e.g. from a shared file. "
+    "Never use it for the current question: resolve_question saves that answer itself.",
+    {"facts": {"type": "array", "items": {"type": "string"}}},
+    ["facts"],
+)
+
+# A discussion can't be restarted while one is open, so a long question list isn't lost by accident.
+TOOLS_WITHOUT_DISCUSSION = [SAVE_TO_MEMORY_TOOL, START_DISCUSSION_TOOL]
+TOOLS_IN_DISCUSSION = [RESOLVE_QUESTION_TOOL, END_DISCUSSION_TOOL, SAVE_UNRELATED_TO_MEMORY_TOOL]
 
 
 class ModelsUnavailableError(Exception):

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import PurePath
@@ -82,6 +83,18 @@ MEMORY_RULES = (
     "the outdated one is hidden. The ids are internal: use them only in replaces and never mention "
     "them (\"#9\", \"entry 9\") in your answers; quote the content instead."
 )
+
+# Memory ids the model leaks into its answers despite MEMORY_RULES: "(#9)", "(#9, #12)", "#9".
+# "PR #12" and HTML entities stay.
+_ID_GROUP = re.compile(r"\s*\((?![^()]*\bPR\b)[^()#]{0,20}#\d{1,5}(?:\s*(?:,|;|and|и)\s*#?\d{1,5})*\)")
+_ID_SINGLE = re.compile(r"(?<!PR )(?<!PR)(?<![\w&/#])#\d{1,5}\b")
+
+
+def strip_memory_ids(text: str) -> str:
+    text = _ID_SINGLE.sub("", _ID_GROUP.sub("", text))
+    text = re.sub(r"[ \t]+([.,;:!?)])", r"\1", text)
+    return re.sub(r"[ \t]{2,}", " ", text)
+
 
 # Transcripts longer than this keep only their latest messages.
 MAX_TRANSCRIPT_CHARS = 150_000
@@ -487,7 +500,8 @@ async def _answer(msg: IncomingMessage, text: str | None = None,
         return Reply(f"⚠️ LLM error ({cfg['model_name']}). Check the logs or switch the key with /set_key.")
 
     notes, created = await _apply_tool_calls(msg, result.tool_calls, discussion)
-    reply = "\n\n".join([result.text.strip(), *notes]).strip()
+    # Notes such as "Similar to #42" keep their ids: the user needs them for /forget.
+    reply = "\n\n".join([strip_memory_ids(result.text).strip(), *notes]).strip()
     reply = reply or "🤔 The model returned an empty answer."
     # Keep the bot's own answers in history, so it remembers what it asked and proposed.
     await asyncio.to_thread(storage.save_message, msg.chat_id, BOT_NAME, reply, msg.is_private)
@@ -530,8 +544,10 @@ def format_memory(m: dict) -> str:
 
 
 def format_messages(messages: list[dict]) -> str:
+    # Ids in the bot's own earlier answers would teach the model to cite them again.
     return "\n".join(
-        f"{m['sender_name']}{' (in DM)' if m['is_private'] else ''}: {m['message_text']}"
+        f"{m['sender_name']}{' (in DM)' if m['is_private'] else ''}: "
+        f"{strip_memory_ids(m['message_text']) if m['sender_name'] == BOT_NAME else m['message_text']}"
         for m in messages
     )
 
@@ -571,7 +587,9 @@ def build_system_prompt(history: list[dict], prs: list[dict], memories: list[dic
     memory_text = "\n".join(format_memory(m) for m in memories) or "Nothing saved yet."
     sections = [
         SYSTEM_PROMPT,
-        f"You are {BOT_NAME}; lines from {BOT_NAME} in the history are your own earlier answers.",
+        f"You are {BOT_NAME}; lines from {BOT_NAME} in the history are your own earlier answers. "
+        "They can contain mistakes and guesses: never treat them as decisions. Only project memory "
+        "and what the team said counts; where your earlier answer disagrees with memory, memory wins.",
         MEMORY_RULES,
         f"=== PROJECT MEMORY: AGREED DECISIONS AND KNOWLEDGE ===\n{memory_text}",
         f"=== OPEN PULL REQUESTS ===\n{open_prs}",

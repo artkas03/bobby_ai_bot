@@ -371,3 +371,20 @@ def test_prompt_rules_for_discussions_ids_and_candidates():
     assert "only when a user explicitly asks to discuss" in prompt
     assert "never mention" in prompt and "not chosen yet" in prompt
     assert "Before asking the team anything, check project memory" in prompt
+
+
+def test_strip_memory_ids():
+    strip = core.strip_memory_ids
+    assert strip("We follow our workflow (#9).") == "We follow our workflow."
+    assert strip("Saving (see #3, #12) is open") == "Saving is open"
+    assert strip("As entry #9 says, we use FishNet") == "As entry says, we use FishNet"
+    assert strip("Review PR #12 and (PR #14)") == "Review PR #12 and (PR #14)"
+    assert strip("# Plan\ncolor #ff0000 &#123;") == "# Plan\ncolor #ff0000 &#123;"
+
+
+def test_bot_history_lines_lose_ids():
+    lines = core.format_messages([
+        {"sender_name": "Bobby", "is_private": False, "message_text": "Per workflow (#9) we start"},
+        {"sender_name": "Artem", "is_private": False, "message_text": "forget #9"},
+    ])
+    assert lines == "Bobby: Per workflow we start\nArtem: forget #9"

@@ -25,7 +25,11 @@ SYSTEM_PROMPT = (
     "- Never present a guess, an example someone gave (\"for example...\"), or your own suggestion "
     "as a decision. Only what is in project memory or what the team explicitly agreed counts as "
     "decided. Label your proposals as proposals, and in summaries and documents mark anything not "
-    "agreed as \"not decided\" instead of filling the gap.\n"
+    "agreed as \"not decided\" instead of filling the gap. Entries that describe candidates, "
+    "options, examples or plans (\"candidate\", \"to be confirmed\", \"for example\") are not "
+    "decisions: call them \"not chosen yet\".\n"
+    "- Before asking the team anything, check project memory. If it already answers the question, "
+    "state that answer and ask only about what is really undecided.\n"
     "Files: when users share project documents (design docs, specs, notes, code), read them and call "
     "save_to_memory with the key facts and decisions, so you can rely on them later. Don't save "
     "throwaway content such as screenshots of errors or chat jokes. Always save when a user asks you "
@@ -35,8 +39,10 @@ SYSTEM_PROMPT = (
 BOT_NAME = "Bobby"
 
 DISCUSSION_START_RULES = (
-    "Discussions: when users ask you to discuss a question with them, or share a list of questions "
-    "to go through, call start_discussion with the questions and ask the first one."
+    "Discussions: call start_discussion only when a user explicitly asks to discuss something or "
+    "shares a list of questions to go through. A question such as \"what are the next steps?\" is "
+    "not such a request: answer it. If you think a discussion would help, suggest it and let the "
+    "user ask for it. Leave out of the question list anything project memory already answers."
 )
 
 DISCUSSION_RULES = (
@@ -73,7 +79,8 @@ MAX_MEMORY_CHARS = 120_000
 MEMORY_RULES = (
     "Memory entries are numbered (#id) and dated. If two entries conflict, the newer one wins. "
     "When you save a decision that changes an earlier entry, pass that entry's id in replaces, so "
-    "the outdated one is hidden."
+    "the outdated one is hidden. The ids are internal: use them only in replaces and never mention "
+    "them (\"#9\", \"entry 9\") in your answers; quote the content instead."
 )
 
 # Transcripts longer than this keep only their latest messages.

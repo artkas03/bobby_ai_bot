@@ -364,3 +364,10 @@ def test_forget_hides_entries(monkeypatch):
 
 def test_prompt_forbids_presenting_guesses_as_decisions():
     assert "Never present a guess" in core.build_system_prompt([], [], [])
+
+
+def test_prompt_rules_for_discussions_ids_and_candidates():
+    prompt = core.build_system_prompt([], [], [])
+    assert "only when a user explicitly asks to discuss" in prompt
+    assert "never mention" in prompt and "not chosen yet" in prompt
+    assert "Before asking the team anything, check project memory" in prompt

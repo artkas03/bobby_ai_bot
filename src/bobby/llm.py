@@ -71,9 +71,10 @@ SAVE_TO_MEMORY_TOOL = _tool(
 
 START_DISCUSSION_TOOL = _tool(
     "start_discussion",
-    "Open a discussion in this chat when users want to discuss a question or a list of questions. "
-    "List every question to go through, in order, each one self-contained (prefix it with its "
-    "section if the list has sections). Skip questions that already have an agreed answer.",
+    "Open a discussion in this chat, only when a user explicitly asks to discuss something or "
+    "shares a list of questions to go through; never on your own initiative. List every question "
+    "to go through, in order, each one self-contained (prefix it with its section if the list has "
+    "sections). Skip questions that project memory already answers.",
     {
         "topic": {"type": "string", "description": "Short name of the discussion"},
         "questions": {"type": "array", "items": {"type": "string"}},

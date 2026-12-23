@@ -3,3 +3,4 @@ uvicorn>=0.58
 litellm>=1.114,<2
 supabase>=2.34,<3
 httpx>=0.26
+fpdf2>=2.8,<3

@@ -278,5 +278,14 @@ def test_tools_depend_on_open_discussion(monkeypatch):
         _stub_answer_deps(monkeypatch, discussion=discussion)
         monkeypatch.setattr(core.llm, "complete", capture)
         asyncio.run(core.handle_message(IncomingMessage(chat_id="1", sender="A", text="hi", is_private=True)))
-    assert seen[0] == ["save_to_memory", "start_discussion"]
-    assert seen[1] == ["resolve_question", "end_discussion", "save_to_memory"]
+    assert seen[0] == ["save_to_memory", "start_discussion", "create_file"]
+    assert seen[1] == ["resolve_question", "end_discussion", "save_to_memory", "create_file"]
+
+
+def test_model_creates_file(monkeypatch):
+    completion = core.llm.Completion("Here it is.", [("create_file", {"filename": "plan.pdf", "content": "# План"})])
+    _stub_answer_deps(monkeypatch, completion=completion)
+    reply = asyncio.run(core.handle_message(IncomingMessage(chat_id="1", sender="A", text="pdf please", is_private=True)))
+    assert [f.name for f in reply.files] == ["plan.pdf"]
+    assert reply.files[0].data.startswith(b"%PDF")
+    assert "📎 plan.pdf" in reply.text

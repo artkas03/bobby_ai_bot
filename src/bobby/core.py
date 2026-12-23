@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePath
 
 from . import llm, storage
+from .files import GeneratedFile, render_file
 
 log = logging.getLogger(__name__)
 
@@ -124,6 +125,7 @@ class IncomingMessage:
 class Reply:
     text: str
     delete_original: bool = False
+    files: list[GeneratedFile] = field(default_factory=list)
 
 
 def parse_command(text: str) -> tuple[str, str] | None:
@@ -159,7 +161,7 @@ async def handle_message(msg: IncomingMessage) -> Reply | None:
     # A file sent without a caption is only recorded; it may be one item of an album.
     if not msg.text or not (msg.is_private or msg.mentions_bot):
         return None
-    return Reply(await _answer(msg))
+    return await _answer(msg)
 
 
 def history_text(msg: IncomingMessage) -> str:
@@ -188,7 +190,7 @@ async def _remember(msg: IncomingMessage, fact: str) -> Reply:
     attachments = await msg.load_attachments()
     if attachments:
         request = fact or "Add these files to the project knowledge."
-        return Reply(await _answer(msg, text=request, attachments=attachments))
+        return await _answer(msg, text=request, attachments=attachments)
     if not fact:
         return Reply("Usage: /remember <fact>, or attach files to /remember")
     await save_facts([fact], msg.sender)
@@ -200,7 +202,7 @@ async def _discuss(msg: IncomingMessage, topic: str) -> Reply:
     await asyncio.to_thread(storage.save_message, msg.chat_id, msg.sender, f"/discuss {topic}".strip(), msg.is_private)
     request = (f"Start a discussion about {subject}: call start_discussion with the questions to go "
                "through, then ask the first one.")
-    return Reply(await _answer(msg, text=request))
+    return await _answer(msg, text=request)
 
 
 async def _current_question(msg: IncomingMessage) -> Reply:
@@ -217,7 +219,7 @@ async def _next(msg: IncomingMessage, decision: str) -> Reply:
     if not decision:
         request = ("Decide whether the team reached a decision on the current question. If so, call "
                    "resolve_question and ask the next question; if not, say what is still open.")
-        return Reply(await _answer(msg, text=request, attachments=[]))
+        return await _answer(msg, text=request, attachments=[])
     discussion, note = await _resolve_question(discussion, decision, msg.sender)
     if discussion is None:
         return Reply(note)
@@ -230,8 +232,8 @@ async def _done(msg: IncomingMessage, note: str) -> Reply:
         return Reply("There is no open discussion in this chat.")
     request = CLOSING_REQUEST + (f" Note from {msg.sender}: {note}" if note else "")
     summary = await _answer(msg, text=request, attachments=[])
-    await asyncio.to_thread(storage.close_discussion, discussion["id"], summary)
-    return Reply(f"🏁 Discussion closed: {discussion['topic']}\n\n{summary}")
+    await asyncio.to_thread(storage.close_discussion, discussion["id"], summary.text)
+    return Reply(f"🏁 Discussion closed: {discussion['topic']}\n\n{summary.text}", files=summary.files)
 
 
 async def _resolve_question(discussion: dict, decision: str, author: str) -> tuple[dict | None, str]:
@@ -261,9 +263,9 @@ def _clean_strings(value) -> list[str]:
 
 
 async def _apply_tool_calls(msg: IncomingMessage, calls: list[tuple[str, dict]],
-                            discussion: dict | None) -> list[str]:
-    """Run what the model asked for and return notes to append to the reply."""
-    notes, facts = [], []
+                            discussion: dict | None) -> tuple[list[str], list[GeneratedFile]]:
+    """Run what the model asked for. Returns notes to append to the reply and files to send."""
+    notes, facts, created = [], [], []
     asked = None  # discussion whose new current question must be shown
     for name, args in calls:
         if name == "save_to_memory":
@@ -280,6 +282,16 @@ async def _apply_tool_calls(msg: IncomingMessage, calls: list[tuple[str, dict]],
                 discussion, note = await _resolve_question(discussion, decision, msg.sender)
                 notes.append(note)
                 asked = discussion
+        elif name == "create_file":
+            filename = str(args.get("filename") or "")
+            try:
+                generated = render_file(filename, str(args.get("content") or ""))
+            except Exception:
+                log.exception("Could not create file %s", filename)
+                notes.append(f"⚠️ Could not create {filename}")
+                continue
+            created.append(generated)
+            notes.append(f"📎 {generated.name}")
         elif name == "end_discussion" and discussion:
             await asyncio.to_thread(storage.close_discussion, discussion["id"], str(args.get("summary") or ""))
             notes.append(f"🏁 Discussion closed: {discussion['topic']}")
@@ -291,7 +303,7 @@ async def _apply_tool_calls(msg: IncomingMessage, calls: list[tuple[str, dict]],
     if asked:
         # Models often return only the tool call with no text, so always show the question.
         notes.append(question_line(asked, "Next question" if asked.get("decisions") else "Question"))
-    return notes
+    return notes, created
 
 
 async def save_facts(facts: list[str], author: str) -> None:
@@ -301,7 +313,7 @@ async def save_facts(facts: list[str], author: str) -> None:
 
 
 async def _answer(msg: IncomingMessage, text: str | None = None,
-                  attachments: list[Attachment] | None = None) -> str:
+                  attachments: list[Attachment] | None = None) -> Reply:
     text = text or msg.text
     await msg.notify_processing()
     if attachments is None:
@@ -329,18 +341,18 @@ async def _answer(msg: IncomingMessage, text: str | None = None,
         result = await llm.complete(cfg["model_name"], cfg["api_key"], prompt, content,
                                     tools=llm.TOOLS_IN_DISCUSSION if discussion else llm.TOOLS_WITHOUT_DISCUSSION)
     except llm.ModelsUnavailableError as error:
-        return f"⏳ The models are overloaded right now ({', '.join(error.models)}). Try again in a minute."
+        return Reply(f"⏳ The models are overloaded right now ({', '.join(error.models)}). Try again in a minute.")
     except Exception:
         # Don't echo the exception: provider errors can include parts of the API key.
         log.exception("LLM call failed for model %s", cfg["model_name"])
-        return f"⚠️ LLM error ({cfg['model_name']}). Check the logs or switch the key with /set_key."
+        return Reply(f"⚠️ LLM error ({cfg['model_name']}). Check the logs or switch the key with /set_key.")
 
-    notes = await _apply_tool_calls(msg, result.tool_calls, discussion)
+    notes, created = await _apply_tool_calls(msg, result.tool_calls, discussion)
     reply = "\n\n".join([result.text.strip(), *notes]).strip()
     reply = reply or "🤔 The model returned an empty answer."
     # Keep the bot's own answers in history, so it remembers what it asked and proposed.
     await asyncio.to_thread(storage.save_message, msg.chat_id, BOT_NAME, reply, msg.is_private)
-    return reply
+    return Reply(reply, files=created)
 
 
 def is_text_file(attachment: Attachment) -> bool:

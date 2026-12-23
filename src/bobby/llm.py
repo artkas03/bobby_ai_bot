@@ -98,9 +98,21 @@ SAVE_UNRELATED_TO_MEMORY_TOOL = _tool(
     ["facts"],
 )
 
+CREATE_FILE_TOOL = _tool(
+    "create_file",
+    "Create a file and send it to the chat, when a user asks for a file or a document. Any text "
+    "format works (txt, md, csv, json, html, ...) and PDF. For PDF write the content as Markdown: "
+    "# headings, - bullets, **bold**, __italic__.",
+    {
+        "filename": {"type": "string", "description": "File name with extension, e.g. summary.pdf"},
+        "content": {"type": "string", "description": "Full file content"},
+    },
+    ["filename", "content"],
+)
+
 # A discussion can't be restarted while one is open, so a long question list isn't lost by accident.
-TOOLS_WITHOUT_DISCUSSION = [SAVE_TO_MEMORY_TOOL, START_DISCUSSION_TOOL]
-TOOLS_IN_DISCUSSION = [RESOLVE_QUESTION_TOOL, END_DISCUSSION_TOOL, SAVE_UNRELATED_TO_MEMORY_TOOL]
+TOOLS_WITHOUT_DISCUSSION = [SAVE_TO_MEMORY_TOOL, START_DISCUSSION_TOOL, CREATE_FILE_TOOL]
+TOOLS_IN_DISCUSSION = [RESOLVE_QUESTION_TOOL, END_DISCUSSION_TOOL, SAVE_UNRELATED_TO_MEMORY_TOOL, CREATE_FILE_TOOL]
 
 
 class ModelsUnavailableError(Exception):

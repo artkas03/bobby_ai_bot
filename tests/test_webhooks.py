@@ -228,3 +228,23 @@ def test_download_retries_network_errors(monkeypatch):
     monkeypatch.setattr(telegram, "call_api", fake_call)
     assert asyncio.run(telegram.download_file("f1")) == b"data"
     assert attempts == ["GET", "GET", "GET"]
+
+
+def test_generated_files_are_sent_as_documents(monkeypatch):
+    from bobby.files import GeneratedFile
+    docs = []
+
+    async def fake_call(method, data):
+        return {"ok": True, "result": {"message_id": 1}}
+
+    async def fake_doc(chat_id, name, data):
+        docs.append((chat_id, name, data))
+
+    async def fake_handle(msg):
+        return Reply("📎 a.txt", files=[GeneratedFile("a.txt", b"hi")])
+
+    monkeypatch.setattr(telegram, "call_api", fake_call)
+    monkeypatch.setattr(telegram, "send_document", fake_doc)
+    monkeypatch.setattr(telegram, "handle_message", fake_handle)
+    client.post("/tg-webhook", json=tg_update(), headers={"X-Telegram-Bot-Api-Secret-Token": "tg-secret"})
+    assert docs == [("5", "a.txt", b"hi")]

@@ -21,6 +21,8 @@ problems and suggests who should resolve them.
   whether you reached a decision: if so, it saves it and moves to the next question; if not, it says
   what is still open. For the current question it sees every message, however many there are, but
   the model is only called when someone tags Bobby or replies to it, which keeps free-tier usage low.
+- **Creates files.** Ask for a summary, a table or a document and Bobby sends it as a file: PDF
+  (Cyrillic supported) or any text format such as txt, md, csv or json.
 - **Remembers its own answers,** so follow-ups make sense.
 - **Understands replies.** When you reply to a message, its text and files are part of the context.
 - **PR awareness.** A GitHub webhook keeps a table of open, closed and merged pull requests.
@@ -108,3 +110,8 @@ Use a tunnel such as [ngrok](https://ngrok.com/) to point the Telegram webhook a
 - LLM keys are stored in the `bot_config` table. Row level security is enabled, so only the service
   role key can read them.
 - Provider error messages are logged, never sent to chat, since they may contain parts of a key.
+
+## Credits
+
+PDFs use the [DejaVu](https://dejavu-fonts.github.io/) fonts, bundled in `src/bobby/fonts` under
+their own license (`LICENSE-DejaVu`).

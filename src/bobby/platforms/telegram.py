@@ -71,6 +71,15 @@ async def send_text(chat_id: str, text: str) -> int | None:
     return message_id
 
 
+async def send_document(chat_id: str, name: str, data: bytes) -> None:
+    url = f"https://api.telegram.org/bot{settings.telegram_token}/sendDocument"
+    res = await request_with_retry("POST", url, timeout=60, data={"chat_id": chat_id},
+                                   files={"document": (name, data)})
+    body = res.json()
+    if not body.get("ok"):
+        log.warning("Telegram sendDocument failed: %s", body.get("description"))
+
+
 async def delete_message(chat_id: str, message_id: int | None) -> None:
     if message_id is not None:
         await call_api("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
@@ -242,4 +251,6 @@ async def webhook(
         if reply.delete_original:
             await call_api("deleteMessage", {"chat_id": incoming.chat_id, "message_id": message["message_id"]})
         await send_text(incoming.chat_id, reply.text)
+        for generated in reply.files:
+            await send_document(incoming.chat_id, generated.name, generated.data)
     return {"ok": True}

@@ -12,7 +12,9 @@ problems and suggests who should resolve them.
   decisions and the list of open PRs.
 - **Project memory.** `/remember <fact>` and agreed decisions are stored with dates. The whole
   memory goes into every answer (with a semantic-search fallback once it grows too large), newer
-  entries win over older ones, and the model hides entries a new decision makes outdated.
+  entries win over older ones, and the model hides entries a new decision makes outdated. Before
+  saving, every fact is compared with existing ones: exact duplicates are skipped, close matches are
+  reported with a `/forget` suggestion.
 - **Learns from files.** Text files (Markdown, code, configs), images and PDFs attached to a
   message, to its album, or to the message you reply to are passed to the model. Bobby saves the
   key facts from project documents to memory and relies on them in later answers.
@@ -61,6 +63,7 @@ GitHub ────webhook──▶ platforms/github.py ───┘      │
 | `/discuss <topic>` | Start a discussion by hand; attach or reply to a question list to use it |
 | `/export [pdf]` | All questions and decisions of the latest discussion as a file, straight from the database |
 | `/export memory [pdf]` | The whole project memory as a file |
+| `/forget <id> [id...]` | Hide outdated memory entries (Bobby suggests ids when a new fact looks similar) |
 | `/question` | Show the current question of the open discussion |
 | `/next [decision]` | Close the current question, with your wording of the decision if given |
 | `/done [note]` | End the discussion and post a summary |
